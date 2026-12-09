@@ -1,0 +1,28 @@
+x-env: &env
+  image: ${CHANNEL_IMAGE:-solo-lite-verifier:20261126-v3}
+  pull_policy: never
+  read_only: true
+  init: true
+  tmpfs: [/tmp]
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  working_dir: /project
+  volumes: [.:/project:ro]
+  networks: [isolated]
+  entrypoint: [python3, -B]
+services:
+  source:
+    <<: *env
+    command: [channels.py, --host, 0.0.0.0, /tmp/events.sqlite]
+  target:
+    <<: *env
+    command: [channels.py, --host, 0.0.0.0, /tmp/events.sqlite]
+  router:
+    <<: *env
+    command: [channels.py, --host, 0.0.0.0, /tmp/routes.sqlite, 'source:8080', 'target:8080']
+  client:
+    <<: *env
+    command: [demo.py, 'router:8080', 'source:8080', 'target:8080']
+networks:
+  isolated:
+    internal: true
