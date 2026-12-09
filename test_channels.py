@@ -21,6 +21,8 @@ def running(app):
 
 
 class HeldTarget(Node):
+    """Target whose channel snapshot push blocks, while reads stay available."""
+
     def __init__(self, path, entered, release):
         super().__init__(path)
         self.entered, self.release = entered, release
@@ -29,7 +31,7 @@ class HeldTarget(Node):
         if (method, path) == ('PUT', '/channels/north'):
             self.entered.set()
             if not self.release.wait(3):
-                raise TimeoutError('fixture did not release copy')
+                raise TimeoutError('fixture did not release drain push')
         return super().dispatch(method, path, data)
 
 
@@ -42,12 +44,13 @@ class MigrationTests(unittest.TestCase):
         self.routes = self.root / 'routes.sqlite'
         self.router = self.enterContext(running(Router(self.source, self.target, self.routes)))
 
-    def test_other_channel_writes_while_copy_is_blocked(self):
+    def test_writes_continue_while_drain_is_blocked(self):
         self.assertEqual(request(self.router, 'PUT', '/channels/north/early', 3)[0], 200)
         with ThreadPoolExecutor(1) as pool:
             result = pool.submit(request, self.router, 'POST', '/move/north')
             try:
                 self.assertTrue(self.entered.wait(2))
+                # The other channel never participates in the handoff.
                 self.assertEqual(request(self.router, 'PUT', '/channels/south/parallel', 7),
                                  (200, {'owner': 'source', 'result': 7}))
             finally:
