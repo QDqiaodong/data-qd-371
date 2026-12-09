@@ -56,6 +56,22 @@ PAIR_JOB_LEASE = 4.0
 PAIR_REAP_INTERVAL = 0.2
 PAIR_ROLLBACK_TIMEOUT = 0.6
 
+# Disaster recovery.  The routing disk (and every file beside it) may be
+# permanently lost, so all evidence needed to rebuild authoritative ownership
+# and committed pairs must live on the two station data disks instead:
+#
+# * ``route_state`` rows are written to both stations when a cutover commits
+#   and survive the routing database disappearing.  They disambiguate a
+#   one-station recovery where snapshots alone cannot say who owns a channel.
+# * ``pair_records`` rows are written in the same transaction as each pair
+#   leg, so a batch whose answer never came back can still be reconstructed
+#   when both legs are present, or undone when only one station holds evidence.
+RECOVER_PROBE_TIMEOUT = 0.6
+RECOVER_LOCK_TIMEOUT = 5.0
+ENROLL_INTERVAL = 0.5
+LIVENESS_INTERVAL = 0.25
+UNKNOWN_OWNER = 'unknown'
+
 # Per-request transport context for the internal batch provenance header.
 # Handler threads are one-request threads, so a thread-local is enough and
 # keeps the wire path identical to an ordinary single-event PUT.
@@ -138,6 +154,19 @@ class Node:
                 conn.execute('ALTER TABLE events ADD COLUMN batch TEXT')
             except sqlite3.OperationalError:
                 pass
+            # Durable cutover evidence: the owner committed for a channel when
+            # this station last took part in a migration.  Written to both
+            # stations so the routing database can be rebuilt from their disks.
+            conn.execute('CREATE TABLE IF NOT EXISTS route_state ('
+                         'channel TEXT PRIMARY KEY, owner TEXT NOT NULL, updated REAL NOT NULL)')
+            # One durable row per committed pair leg, inserted atomically with
+            # the event it describes.  Recovery joins the two stations' rows to
+            # decide which batches truly committed and which only half-wrote.
+            conn.execute('CREATE TABLE IF NOT EXISTS pair_records ('
+                         'batch TEXT NOT NULL, channel TEXT NOT NULL, '
+                         'event TEXT NOT NULL, value INTEGER NOT NULL, '
+                         'doc TEXT NOT NULL, updated REAL NOT NULL, '
+                         'PRIMARY KEY(batch, channel)) WITHOUT ROWID')
 
     def _fenced(self, channel):
         """Return the active fence token for a channel, expiring stale ones."""
@@ -184,15 +213,32 @@ class Node:
         if event in observed:
             if observed[event] != sample:
                 raise Rejected(409, 'event identity conflict')
-            return sample
-        if len(observed) >= MAX_EVENTS:
-            raise Rejected(507, 'channel capacity reached')
+            result = sample
+        else:
+            if len(observed) >= MAX_EVENTS:
+                raise Rejected(507, 'channel capacity reached')
+            marker = getattr(request_context, 'pair_batch', None)
+            if not isinstance(marker, str) or not EVENT.fullmatch(marker):
+                marker = None
+            conn.execute('INSERT INTO events (channel,id,value,batch) VALUES (?,?,?,?)',
+                         (channel, event, sample, marker))
+            result = sample
+        # A pair leg carries its batch marker and the canonical two-station
+        # document.  The evidence row is upserted in the same transaction as
+        # the event, including for a pre-existing same-value leg, so recovery
+        # can prove the batch committed on this channel even when the event
+        # itself was already there.
         marker = getattr(request_context, 'pair_batch', None)
-        if not isinstance(marker, str) or not EVENT.fullmatch(marker):
-            marker = None
-        conn.execute('INSERT INTO events (channel,id,value,batch) VALUES (?,?,?,?)',
-                     (channel, event, sample, marker))
-        return sample
+        doc = getattr(request_context, 'pair_doc', None)
+        if (isinstance(marker, str) and EVENT.fullmatch(marker)
+                and isinstance(doc, str) and 0 < len(doc) <= MAX_BODY):
+            conn.execute(
+                'INSERT INTO pair_records(batch,channel,event,value,doc,updated) '
+                'VALUES (?,?,?,?,?,?) ON CONFLICT(batch,channel) DO UPDATE SET '
+                'event=excluded.event, value=excluded.value, doc=excluded.doc, '
+                'updated=excluded.updated',
+                (marker, channel, event, sample, doc, time.time()))
+        return result
 
     def pair_rollback(self, path, data):
         """Internal compensation: delete only rows marked with this batch."""
@@ -216,13 +262,121 @@ class Node:
                         'DELETE FROM events WHERE channel=? AND id=? AND batch=?',
                         (channel, event, batch))
                     removed += cur.rowcount
+                    # The durable leg evidence is part of the same provenance:
+                    # an undone half-batch must leave no trace that recovery
+                    # could later mistake for a committed pair.
+                    conn.execute('DELETE FROM pair_records WHERE batch=? AND channel=?',
+                                 (batch, channel))
         return {'rolled_back': removed}
+
+    def route_state(self, path, data):
+        """Read or replace the durable per-channel ownership marker."""
+        parts = path.split('/')
+        if len(parts) != 3 or parts[1] != 'route-state' or parts[2] not in CHANNELS:
+            raise Rejected(404, 'unknown route state endpoint')
+        channel = parts[2]
+        if data is None:
+            with database(self.path) as conn:
+                row = conn.execute('SELECT owner FROM route_state WHERE channel=?',
+                                   (channel,)).fetchone()
+            return {'channel': channel, 'owner': row[0] if row is not None else None}
+        if not isinstance(data, dict) or data.get('owner') not in ('source', 'target'):
+            raise Rejected(400, 'invalid route state request')
+        with database(self.path, write=True) as conn:
+            conn.execute(
+                'INSERT INTO route_state(channel,owner,updated) VALUES (?,?,?) '
+                'ON CONFLICT(channel) DO UPDATE SET owner=excluded.owner, updated=excluded.updated',
+                (channel, data['owner'], time.time()))
+        return {'channel': channel, 'owner': data['owner']}
+
+    def pair_record_upsert(self, path, data):
+        """Admin backfill of one durable pair leg without touching events."""
+        parts = path.split('/')
+        if (len(parts) != 4 or parts[1] != 'admin' or parts[2] != 'pair-record'
+                or not EVENT.fullmatch(parts[3])):
+            raise Rejected(404, 'unknown pair record endpoint')
+        batch = parts[3]
+        if not isinstance(data, dict):
+            raise Rejected(400, 'invalid pair record request')
+        channel = data.get('channel')
+        event = data.get('event')
+        if channel not in CHANNELS or not isinstance(event, str) or not EVENT.fullmatch(event):
+            raise Rejected(400, 'invalid pair record leg')
+        sample = value(data.get('value'))
+        doc = data.get('doc')
+        if not isinstance(doc, str) or not doc or len(doc) > MAX_BODY:
+            raise Rejected(400, 'invalid pair record document')
+        with self._channel_locks[channel]:
+            with database(self.path, write=True) as conn:
+                conn.execute(
+                    'INSERT INTO pair_records(batch,channel,event,value,doc,updated) '
+                    'VALUES (?,?,?,?,?,?) ON CONFLICT(batch,channel) DO UPDATE SET '
+                    'event=excluded.event, value=excluded.value, doc=excluded.doc, '
+                    'updated=excluded.updated',
+                    (batch, channel, event, sample, doc, time.time()))
+        return {'batch': batch, 'channel': channel}
+
+    def pair_records(self, path):
+        """Return durable pair legs grouped as ``{batch: {channel: leg}}``."""
+        if path != '/pair-records':
+            raise Rejected(404, 'unknown pair records endpoint')
+        with database(self.path) as conn:
+            rows = conn.execute(
+                'SELECT batch, channel, event, value, doc FROM pair_records').fetchall()
+        records = {}
+        for batch, channel, event, sample, doc in rows:
+            records.setdefault(batch, {})[channel] = {
+                'channel': channel, 'event': event,
+                'value': sample, 'doc': doc}
+        return records
+
+    def marked_events(self, path):
+        """Return events still carrying an unresolved batch marker per channel."""
+        if path != '/marked-events':
+            raise Rejected(404, 'unknown marked events endpoint')
+        with database(self.path) as conn:
+            rows = conn.execute(
+                'SELECT channel, id, batch FROM events WHERE batch IS NOT NULL').fetchall()
+        marked = {channel: {} for channel in CHANNELS}
+        for channel, event, batch in rows:
+            marked.setdefault(channel, {})[event] = batch
+        return marked
+
+    def diagnostics(self, path):
+        if path != '/diag/info':
+            raise Rejected(404, 'unknown diagnostics endpoint')
+        with database(self.path) as conn:
+            event_count = conn.execute('SELECT COUNT(*) FROM events').fetchone()[0]
+            pair_count = conn.execute('SELECT COUNT(*) FROM pair_records').fetchone()[0]
+            routes = dict(conn.execute('SELECT channel, owner FROM route_state').fetchall())
+        return {'events': event_count, 'pair_records': pair_count,
+                'route_state': routes}
 
     def dispatch(self, method, path, data):
         if method == 'POST' and path.startswith(('/fence/', '/unfence/')):
             return self.fence(path, data)
         if method == 'POST' and path.startswith('/pair/rollback/'):
             return self.pair_rollback(path, data)
+        if path.startswith('/route-state/'):
+            if method not in ('GET', 'POST'):
+                raise Rejected(405, 'method unsupported')
+            return self.route_state(path, data)
+        if path.startswith('/admin/pair-record/'):
+            if method != 'POST':
+                raise Rejected(405, 'method unsupported')
+            return self.pair_record_upsert(path, data)
+        if path == '/pair-records':
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.pair_records(path)
+        if path == '/marked-events':
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.marked_events(path)
+        if path == '/diag/info':
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.diagnostics(path)
         channel, event = event_path(path)
         if method not in ('GET', 'PUT'):
             raise Rejected(405, 'method unsupported')
@@ -284,6 +438,12 @@ class Router:
         self.path = path
         self.locks = {channel: Lock() for channel in CHANNELS}
         self._reaper_stop = threading.Event()
+        # Serializes concurrent POST /recover calls across this gateway; the
+        # shared routing database plus idempotent node evidence keeps recovery
+        # safe across the two gateways as well.
+        self._recover_lock = Lock()
+        # Last observed reachability of each station, cached between probes.
+        self._live = {'source': True, 'target': True}
         with closing(sqlite3.connect(path)) as conn, conn:
             if conn.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
                 raise RuntimeError('SQLite WAL required')
@@ -304,12 +464,407 @@ class Router:
                          'batch TEXT PRIMARY KEY, doc TEXT NOT NULL, legs TEXT NOT NULL DEFAULT \'[]\', '
                          'state TEXT NOT NULL DEFAULT \'running\', deadline REAL NOT NULL, '
                          'updated REAL NOT NULL)')
+            # One-row enrollment marker.  A routing database is either an
+            # established one (reopened with its route/pairs intact) or a
+            # freshly inserted replacement that must be reconstructed before
+            # it may serve traffic.
+            conn.execute('CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+            # Shared station liveness so both gateways degrade identically when
+            # one station is unreachable, even if that gateway has not probed
+            # it itself.
+            conn.execute('CREATE TABLE IF NOT EXISTS node_state ('
+                         'node TEXT PRIMARY KEY, reachable INTEGER NOT NULL, updated REAL NOT NULL)')
         self._reaper = Thread(target=self._reap_loop, name='pair-reaper', daemon=True)
+        self._enroller = Thread(target=self._enroll_loop, name='route-enroller', daemon=True)
+        self._liveness = Thread(target=self._liveness_loop, name='node-liveness', daemon=True)
+        self._bootstrap()
         self._reaper.start()
+        self._enroller.start()
+        self._liveness.start()
 
     def close(self):
         self._reaper_stop.set()
         self._reaper.join(timeout=1.0)
+        self._enroller.join(timeout=1.0)
+        self._liveness.join(timeout=1.0)
+
+    # --------------------------------------------------------- enrollment
+
+    def _meta(self, key):
+        with database(self.path) as conn:
+            row = conn.execute('SELECT value FROM meta WHERE key=?', (key,)).fetchone()
+        return row[0] if row is not None else None
+
+    def _set_meta(self, key, value):
+        with database(self.path, write=True) as conn:
+            conn.execute('INSERT INTO meta(key,value) VALUES(?,?) '
+                         'ON CONFLICT(key) DO UPDATE SET value=excluded.value', (key, value))
+
+    def enrolled(self):
+        return self._meta('enrolled') == '1'
+
+    def _bootstrap(self):
+        """Decide whether a brand-new routing disk may serve immediately.
+
+        An established routing database already carries committed state and is
+        enrolled straight away.  An empty replacement disk is enrolled only
+        when both stations are reachable and hold no recovery evidence at all
+        (the ordinary fresh-cluster case); otherwise it stays gated until an
+        operator runs ``POST /recover``.
+        """
+        with database(self.path) as conn:
+            established = (conn.execute('SELECT COUNT(*) FROM route').fetchone()[0]
+                           or conn.execute('SELECT COUNT(*) FROM pairs').fetchone()[0]
+                           or conn.execute('SELECT COUNT(*) FROM pair_jobs').fetchone()[0]
+                           or conn.execute('SELECT COUNT(*) FROM migration').fetchone()[0])
+        if established:
+            self._set_meta('enrolled', '1')
+            return
+        statuses = self._probe_nodes()
+        if all(statuses.values()) and self._stations_probably_empty():
+            self._adopt_default_routes()
+            self._set_meta('enrolled', '1')
+
+    def _probe_nodes(self):
+        """Return ``{node: reachable}`` from one cheap probe each."""
+        statuses = {}
+        for name, endpoint in self.endpoints.items():
+            try:
+                call(endpoint, 'GET', '/diag/info', timeout=RECOVER_PROBE_TIMEOUT)
+                statuses[name] = True
+            except Rejected:
+                statuses[name] = False
+        self._record_liveness(statuses)
+        return statuses
+
+    def _record_liveness(self, statuses):
+        now = time.time()
+        with database(self.path, write=True) as conn:
+            for name, reachable in statuses.items():
+                conn.execute(
+                    'INSERT INTO node_state(node,reachable,updated) VALUES(?,?,?) '
+                    'ON CONFLICT(node) DO UPDATE SET reachable=excluded.reachable, '
+                    'updated=excluded.updated',
+                    (name, 1 if reachable else 0, now))
+        self._live.update(statuses)
+
+    def _stations_probably_empty(self):
+        for endpoint in self.endpoints.values():
+            try:
+                info = call(endpoint, 'GET', '/diag/info', timeout=RECOVER_PROBE_TIMEOUT)
+            except Rejected:
+                return False
+            if info.get('events') or info.get('pair_records') or info.get('route_state'):
+                return False
+        return True
+
+    def _adopt_default_routes(self):
+        with database(self.path, write=True) as conn:
+            for channel in CHANNELS:
+                conn.execute('INSERT INTO route(channel,owner) VALUES(?,?) '
+                             'ON CONFLICT(channel) DO NOTHING', (channel, 'source'))
+
+    def _enroll_loop(self):
+        # Reconcile evidence onto an intact routing database and keep retrying
+        # enrollment for a replacement disk while stations are unavailable.
+        while not self._reaper_stop.wait(ENROLL_INTERVAL):
+            try:
+                if self.enrolled():
+                    self._reconcile_evidence()
+                else:
+                    statuses = self._probe_nodes()
+                    if all(statuses.values()):
+                        self.recover()
+            except Exception:
+                pass
+
+    def _reconcile_evidence(self):
+        """Backfill station evidence missing because it was written elsewhere.
+
+        The routing database is the authority while it survives.  This makes
+        every station eventually carry the current route marker and every
+        committed pair leg, so a later total loss still has full evidence.
+        """
+        statuses = self._probe_nodes()
+        if not all(statuses.values()):
+            return
+        with database(self.path) as conn:
+            if (conn.execute('SELECT COUNT(*) FROM migration').fetchone()[0]
+                    or conn.execute('SELECT COUNT(*) FROM pair_jobs').fetchone()[0]):
+                return
+            routes = dict(conn.execute('SELECT channel, owner FROM route').fetchall())
+            pairs = conn.execute('SELECT doc FROM pairs').fetchall()
+        for channel, owner in routes.items():
+            if owner not in self.endpoints:
+                continue
+            try:
+                self._write_route_state(channel, owner)
+            except Rejected:
+                pass
+        for batch, doc_text in pairs:
+            try:
+                doc = json.loads(doc_text)
+            except (ValueError, TypeError):
+                continue
+            self._backfill_pair_leg(batch, doc)
+
+    def _backfill_pair_leg(self, batch, doc):
+        canonical = pair_canonical(doc)
+        for channel in CHANNELS:
+            spec = doc.get(channel)
+            if not isinstance(spec, dict) or len(spec) != 1:
+                continue
+            event, sample = next(iter(spec.items()))
+            owner, _ = self.routing(channel)
+            endpoint = self.endpoints[owner]
+            try:
+                call(endpoint, 'POST', f'/admin/pair-record/{batch}',
+                     {'channel': channel, 'event': event,
+                      'value': sample, 'doc': canonical},
+                     timeout=PAIR_CALL_TIMEOUT)
+            except Rejected:
+                pass
+
+    def _liveness_loop(self):
+        while not self._reaper_stop.wait(LIVENESS_INTERVAL):
+            try:
+                self._probe_nodes()
+            except Exception:
+                pass
+
+    def _node_reachable(self, name):
+        """Cached reachability; the shared node_state table backs a cold cache."""
+        with database(self.path) as conn:
+            row = conn.execute('SELECT reachable FROM node_state WHERE node=?',
+                               (name,)).fetchone()
+        if row is None:
+            return True
+        reachable = row[0] == 1
+        self._live[name] = reachable
+        return reachable
+
+    def _degraded(self):
+        return not all(self._node_reachable(name) for name in self.endpoints)
+
+    # ---------------------------------------------------------------- recovery
+
+    def _node_snapshot(self, name, channel):
+        return call(self.endpoints[name], 'GET', f'/channels/{channel}',
+                    timeout=RECOVER_PROBE_TIMEOUT)
+
+    def _node_route_marker(self, name, channel):
+        result = call(self.endpoints[name], 'GET', f'/route-state/{channel}',
+                      timeout=RECOVER_PROBE_TIMEOUT)
+        owner = result.get('owner')
+        return owner if owner in ('source', 'target') else None
+
+    def _write_route_state(self, channel, owner):
+        for name in ('source', 'target'):
+            call(self.endpoints[name], 'POST', f'/route-state/{channel}',
+                 {'owner': owner}, timeout=RECOVER_PROBE_TIMEOUT)
+
+    @staticmethod
+    def _infer_owner(source_view, target_view):
+        """Infer an owner from snapshots when both stations are reachable.
+
+        A completed cutover leaves every source event on the target, after
+        which new writes land only on the target, so the target is normally a
+        strict superset of the source.  A shared key with different values is
+        genuine divergence no owner can safely serve.  Events that remain only
+        on the source mean the channel never migrated.
+        """
+        for event, sample in source_view.items():
+            if event in target_view and target_view[event] != sample:
+                return None
+        if all(target_view.get(event) == sample
+               for event, sample in source_view.items()) and target_view:
+            return 'target'
+        return 'source'
+
+    def _decide_channel(self, channel, reachable):
+        """Return the serviceable owner, or ``None`` while it is undecided."""
+        if all(reachable.values()):
+            try:
+                source_view = self._node_snapshot('source', channel)
+                target_view = self._node_snapshot('target', channel)
+            except Rejected:
+                return None
+            inferred = self._infer_owner(source_view, target_view)
+            if inferred is None:
+                return None
+            # Confirm the inference against the durable cutover markers when
+            # both stations remember one; a contradiction stays undecided.
+            markers = []
+            for name in ('source', 'target'):
+                try:
+                    marker = self._node_route_marker(name, channel)
+                except Rejected:
+                    marker = None
+                if marker is not None:
+                    markers.append(marker)
+            if markers and any(marker != inferred for marker in markers):
+                return None
+            return inferred
+        # Degraded recovery: the durable cutover markers settle ownership while
+        # the other station is silent.  A reachable station that remembers
+        # itself as the owner is serviceable.  A reachable source with no
+        # target-marker history still holding the channel is authoritative for
+        # a channel that never migrated; anything else stays undecided (null)
+        # and its traffic returns 503, even when the healthy station keeps a
+        # full old copy of the data.
+        saw_target_marker = False
+        for name in ('source', 'target'):
+            if not reachable[name]:
+                continue
+            try:
+                marker = self._node_route_marker(name, channel)
+            except Rejected:
+                return None
+            if marker == name:
+                return name
+            if marker == 'target':
+                saw_target_marker = True
+        if reachable['source'] and not reachable['target'] and not saw_target_marker:
+            try:
+                if self._node_snapshot('source', channel):
+                    return 'source'
+            except Rejected:
+                return None
+        return None
+
+    def _collect_pair_evidence(self, reachable):
+        """Gather ``{batch: {channel: leg}}`` from every reachable station."""
+        evidence = {}
+        for name in ('source', 'target'):
+            if not reachable[name]:
+                continue
+            records = call(self.endpoints[name], 'GET', '/pair-records',
+                           timeout=RECOVER_PROBE_TIMEOUT)
+            if not isinstance(records, dict):
+                continue
+            for batch, legs in records.items():
+                if not isinstance(legs, dict):
+                    continue
+                for channel, leg in legs.items():
+                    if (channel not in CHANNELS or not isinstance(leg, dict)
+                            or not isinstance(leg.get('event'), str)
+                            or not EVENT.fullmatch(leg['event'])
+                            or type(leg.get('value')) is not int):
+                        continue
+                    evidence.setdefault(batch, {})[channel] = leg
+        return evidence
+
+    def _rollback_recovered_batch(self, batch, doc):
+        """Undo a half-committed batch on every station that holds a leg.
+
+        Scoped by the batch marker, so a pre-existing same-value sample (whose
+        event row carries no marker from this batch) is never deleted.
+        """
+        for channel in CHANNELS:
+            spec = doc.get(channel) if isinstance(doc, dict) else None
+            if not isinstance(spec, dict) or len(spec) != 1:
+                continue
+            event = next(iter(spec))
+            for name in ('source', 'target'):
+                try:
+                    call(self.endpoints[name], 'POST', f'/pair/rollback/{batch}',
+                         {'legs': [{'channel': channel, 'id': event}]},
+                         timeout=PAIR_ROLLBACK_TIMEOUT)
+                except Rejected:
+                    pass
+
+    def _recover_pairs(self, reachable):
+        """Rebuild committed pairs and erase one-leg leftovers.
+
+        Both stations must answer: a two-leg batch cannot be distinguished from
+        a half-written one while a station is silent, so pair work waits.
+        """
+        if not all(reachable.values()):
+            return
+        evidence = self._collect_pair_evidence(reachable)
+        with database(self.path) as conn:
+            existing = dict(conn.execute('SELECT batch, doc FROM pairs').fetchall())
+        inserts = []
+        for batch, legs in evidence.items():
+            if not EVENT.fullmatch(batch):
+                continue
+            if set(legs) == set(CHANNELS):
+                docs = {legs[channel].get('doc') for channel in CHANNELS}
+                if len(docs) != 1:
+                    continue
+                try:
+                    doc = json.loads(next(iter(docs)))
+                    parse_pair_batch(batch, doc)
+                except (ValueError, TypeError, Rejected):
+                    continue
+                consistent = all(
+                    doc[channel] == {legs[channel]['event']: legs[channel]['value']}
+                    for channel in CHANNELS)
+                if consistent and batch not in existing:
+                    inserts.append((batch, pair_canonical(doc)))
+                elif batch in existing and existing[batch] != pair_canonical(doc):
+                    raise Rejected(409, 'pair batch content conflict')
+            elif len(legs) == 1:
+                # Only one station ever durably accepted this batch: it never
+                # committed.  Rebuild its intended document solely to scope the
+                # rollback; nothing about it enters the committed table.
+                leg = next(iter(legs.values()))
+                channel = leg['channel']
+                try:
+                    doc = json.loads(leg.get('doc'))
+                except (ValueError, TypeError):
+                    doc = None
+                if isinstance(doc, dict) and set(doc) == set(CHANNELS):
+                    self._rollback_recovered_batch(batch, doc)
+        if inserts:
+            with database(self.path, write=True) as conn:
+                count = conn.execute('SELECT COUNT(*) FROM pairs').fetchone()[0]
+                for batch, canonical in inserts:
+                    if count >= BATCH_LIMIT:
+                        break
+                    conn.execute(
+                        'INSERT INTO pairs(batch,doc,created,committed) VALUES(?,?,?,?) '
+                        'ON CONFLICT(batch) DO NOTHING',
+                        (batch, canonical, time.time(), time.time()))
+                    count += 1
+                conn.execute('DELETE FROM pair_jobs')
+
+    def recover(self):
+        """Rebuild routing state onto a replacement routing disk.
+
+        Idempotent and repeatable: every station write is an upsert and every
+        routing-table row is reconciled rather than blindly replaced.  Works
+        with one station unreachable, reporting ``null`` for any channel whose
+        authoritative owner cannot be confirmed from the remaining evidence.
+        """
+        if not self._recover_lock.acquire(timeout=RECOVER_LOCK_TIMEOUT):
+            raise Rejected(503, 'recovery already in progress')
+        try:
+            reachable = self._probe_nodes()
+            owners = {}
+            for channel in CHANNELS:
+                owners[channel] = self._decide_channel(channel, reachable)
+            with database(self.path, write=True) as conn:
+                for channel, owner in owners.items():
+                    stored = owner if owner is not None else UNKNOWN_OWNER
+                    conn.execute(
+                        'INSERT INTO route(channel,owner) VALUES(?,?) '
+                        'ON CONFLICT(channel) DO UPDATE SET owner=excluded.owner',
+                        (channel, stored))
+            # Durable markers are only refreshed while both stations answer;
+            # the existing evidence on a silent station must not be overwritten.
+            if all(reachable.values()):
+                for channel, owner in owners.items():
+                    if owner is not None:
+                        try:
+                            self._write_route_state(channel, owner)
+                        except Rejected:
+                            pass
+                self._recover_pairs(reachable)
+            self._set_meta('enrolled', '1')
+            return owners
+        finally:
+            self._recover_lock.release()
 
     # ------------------------------------------------------------------ pairs
 
@@ -438,10 +993,12 @@ class Router:
             time.sleep(POLL_INTERVAL)
 
     def _pair_node_call(self, endpoint, method, path, data=None, batch=None,
-                        budget=PAIR_READ_BUDGET, lease_batch=None):
+                        budget=PAIR_READ_BUDGET, lease_batch=None, doc=None):
         """Call a node leg, retrying retryable availability/fence failures."""
         deadline = time.monotonic() + budget
         headers = {'X-Pair-Batch': batch} if batch else None
+        if headers is not None and doc is not None:
+            headers['X-Pair-Doc'] = doc
         last = None
         while True:
             if lease_batch is not None:
@@ -458,6 +1015,7 @@ class Router:
             time.sleep(POLL_INTERVAL)
 
     def _run_pair_saga(self, batch, doc):
+        canonical = pair_canonical(doc)
         plan = [(channel, next(iter(doc[channel])), doc[channel][next(iter(doc[channel]))])
                 for channel in CHANNELS]
         # Phase 1: read-only conflict/capacity validation of both legs against
@@ -488,14 +1046,23 @@ class Router:
         # Phase 2: durably write each new leg through the ordinary event path.
         # Order north first so the station whose owner is the stalled target in
         # the acceptance scenario parks before the healthy south leg is sent.
+        # Every leg (including one that joins a pre-existing same-value event)
+        # carries its pair evidence so recovery can prove a two-leg commit.
         for channel, event, sample in plan:
             if (channel, event) in preexisting:
+                endpoint = self._owner_endpoint(channel)
+                self._touch_job(batch)
+                self._pair_node_call(
+                    endpoint, 'PUT', f'/channels/{channel}/{event}', sample,
+                    batch=batch, budget=PAIR_WRITE_BUDGET,
+                    lease_batch=batch, doc=canonical)
                 continue
             endpoint = self._owner_endpoint(channel)
             self._touch_job(batch)
             self._pair_node_call(
                 endpoint, 'PUT', f'/channels/{channel}/{event}', sample,
-                batch=batch, budget=PAIR_WRITE_BUDGET, lease_batch=batch)
+                batch=batch, budget=PAIR_WRITE_BUDGET,
+                lease_batch=batch, doc=canonical)
 
     def put_pair(self, batch, data):
         doc = parse_pair_batch(batch, data)
@@ -582,6 +1149,30 @@ class Router:
             phase = migration[0]
         return owner, phase
 
+    def _committed_batches(self):
+        with database(self.path) as conn:
+            return {row[0] for row in conn.execute('SELECT batch FROM pairs')}
+
+    def _uncommitted_markers(self, channel, owner):
+        """Batch markers on the owner that belong to no committed batch.
+
+        After a routing-disk rebuild these are exactly the half-written pair
+        legs awaiting (or surviving) rollback; their events must stay hidden
+        and must not occupy readable capacity until the batch is settled.
+        """
+        marked = call(self.endpoints[owner], 'GET', '/marked-events',
+                      timeout=EVENT_TIMEOUT).get(channel, {})
+        committed = self._committed_batches()
+        return {event for event, batch in marked.items() if batch not in committed}
+
+    def _gate_serving(self, method, path):
+        """Apply enrollment and degraded-mode channel availability rules."""
+        if not self.enrolled():
+            raise Rejected(503, 'routing database recovering; call POST /recover')
+        if path.startswith('/pairs/') or path.startswith('/move/'):
+            if self._degraded():
+                raise Rejected(503, 'paired writes and migrations need both stations')
+
     def acquire_migration(self, channel):
         holder = uuid.uuid4().hex
         token = uuid.uuid4().hex
@@ -626,6 +1217,9 @@ class Router:
 
     def dispatch(self, method, path, data):
         path = path.split('?', 1)[0]
+        if path == '/recover' and method == 'POST':
+            return self.recover()
+        self._gate_serving(method, path)
         if path.startswith('/pairs/'):
             return self.dispatch_pair(method, path, data)
         if path.startswith('/move/') and method == 'POST':
@@ -636,25 +1230,39 @@ class Router:
         channel, event = event_path(path)
         if method not in ('GET', 'PUT') or method == 'PUT' and event is None:
             raise Rejected(405, 'method unsupported')
+        owner, phase = self.routing(channel)
+        if owner == UNKNOWN_OWNER or not self._node_reachable(owner):
+            # The authoritative owner cannot currently be served; even a full
+            # old copy on the healthy station must not answer for the channel.
+            raise Rejected(503, 'channel owner temporarily unavailable')
         if method == 'GET':
-            owner, _ = self.routing(channel)
             if event is not None:
                 # A sample owned by an unresolved pair batch stays invisible
                 # through the gateway until the batch commits.
                 if self._pending_identity(channel, event):
                     raise Rejected(404, 'event missing')
+                if event in self._uncommitted_markers(channel, owner):
+                    raise Rejected(404, 'event missing')
                 result = call(self.endpoints[owner], method, path, data, EVENT_TIMEOUT)
                 return {'owner': owner, 'result': result}
             view = call(self.endpoints[owner], method, path, data, EVENT_TIMEOUT)
-            return {'owner': owner, 'result': self._filter_pending(channel, view)}
+            view = self._filter_pending(channel, view)
+            hidden = self._uncommitted_markers(channel, owner)
+            return {'owner': owner,
+                    'result': {key: sample for key, sample in view.items()
+                               if key not in hidden}}
         # A single write colliding with an unresolved pair identity may be
         # told to retry; otherwise it races the saga at the node and the node's
         # own identity/capacity rules decide the outcome.
         if event is not None and self._pending_identity(channel, event):
             raise Rejected(503, 'pair batch pending, retry the single write')
+        if event is not None and event in self._uncommitted_markers(channel, owner):
+            raise Rejected(503, 'unresolved pair leg, retry once recovery settles')
         deadline = time.monotonic() + HANDOFF_WAIT
         while True:
             owner, phase = self.routing(channel)
+            if owner == UNKNOWN_OWNER or not self._node_reachable(owner):
+                raise Rejected(503, 'channel owner temporarily unavailable')
             if owner == 'target':
                 result = call(self.endpoints['target'], method, path, data, EVENT_TIMEOUT)
                 return {'owner': 'target', 'result': result}
@@ -712,6 +1320,11 @@ class Router:
                 fenced = True
                 self.refresh_migration(channel, holder, 'switching')
                 copied = self.drain_and_verify(channel, holder)
+                # Persist the cutover decision on both station disks before the
+                # routing transaction.  These markers are the evidence a
+                # replacement routing disk uses to rebuild authority after the
+                # shared routing database is permanently lost.
+                self._write_route_state(channel, 'target')
                 with database(self.path, write=True) as conn:
                     conn.execute('INSERT INTO route(channel,owner) VALUES(?,?) '
                                  'ON CONFLICT(channel) DO UPDATE SET owner=excluded.owner',
@@ -739,6 +1352,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def exchange(self):
         request_context.pair_batch = self.headers.get('X-Pair-Batch')
+        request_context.pair_doc = self.headers.get('X-Pair-Doc')
         try:
             length = self.headers.get('Content-Length', '0')
             if (self.headers.get('Transfer-Encoding') or len(length) > 8
@@ -761,6 +1375,7 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 503, {'error': 'store temporarily unavailable'}
         finally:
             request_context.pair_batch = None
+            request_context.pair_doc = None
         raw = json.dumps(result).encode('utf-8')
         try:
             self.send_response(status)
@@ -781,6 +1396,9 @@ class GatewayServer(ThreadingHTTPServer):
     """Threading server that stops app background workers on shutdown."""
 
     daemon_threads = True
+    # A restarted station or reopened gateway must be able to rebind its
+    # loopback port immediately instead of waiting out TIME_WAIT.
+    allow_reuse_address = True
 
     def shutdown(self):
         app = getattr(self, 'app', None)

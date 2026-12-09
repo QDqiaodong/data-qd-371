@@ -30,6 +30,26 @@ Pair legs obey the same event identity and the same 512-event-per-channel cap as
 
 In-flight batches are lease-backed rows in the shared routing database. While a batch is unresolved, its new identities are hidden from gateway list/single reads (they answer `404`), and a concurrent single PUT for the same identity may receive a retryable `503`; if that single write wins the node race first (`200`), it is preserved and a retried batch re-validates against the current conflicts and capacity. The saga validates both legs before writing, retries short node outages, and is idempotent on every leg, so an unknown-result batch is either fully committed or fully absent and can be queried (`404`/`200`) and retried with the same batch ID from either gateway or a reopened one. A background reaper releases expired leases and undoes marked partial legs; after both nodes answer again this completes within five seconds. Contention or overlap with a cutover may surface as retryable `503`; on success the pair is delivered to the owners committed at commit time.
 
+## Rebuilding after a total routing-disk loss
+
+When the shared routing database and every file beside it are permanently lost, a replacement empty disk can rebuild authoritative ownership and the committed pair batches from evidence kept on the two station data disks. This only applies when both stations and their stores are intact and no migration or pairing is in flight; all ordinary read/write, migration and pairing rules and capacity limits keep working afterwards.
+
+Each station durably records two kinds of evidence:
+
+* `route_state` — the owner committed for a channel, written to **both** stations inside a cutover before the routing transaction flips.
+* `pair_records` — one row per committed pair leg, inserted atomically with its event (including a leg that joins a pre-existing same-value event) and carrying the canonical batch document.
+
+An empty replacement routing disk does not guess authority. If both stations answer and hold no evidence at all (a genuinely fresh cluster) it enrolls with the default source ownership; otherwise every channel stays gated with retryable `503` until an operator runs recovery.
+
+`POST /recover` takes no body and is idempotent and repeatable from either gateway. It probes both stations and returns `200` with `{"north": owner, "south": owner}`, each value the currently serviceable `"source"`, `"target"`, or `null` while ownership cannot be settled.
+
+* With both stations reachable, ownership is inferred from the channel snapshots and confirmed against the durable markers; divergent same-ID values leave the channel undecided (`null`) and unserveable until reconciled.
+* With one station unreachable, only the surviving station's own marker (or a non-empty, never-cut-over source) is serviceable. A channel whose owner cannot be confirmed answers retryable `503` for reads and writes, even if the healthy station keeps a complete old copy. Paired reads/writes and migrations always return `503` until both stations answer again.
+* Healthy, owned channels keep their original single-read, single-write and same-value retry semantics, and up to eight concurrent single PUTs still return inside the 1.5 s budget. Samples belonging to an unresolved batch stay hidden until the batch settles.
+* Committed pairs are reconstructed only when both legs' evidence is present and agrees; the same batch retried stays idempotent and a changed document returns `409`. A batch with evidence on only one station never committed: its batch-marked rows and evidence are rolled back (freeing the event capacity), while pre-existing same-value samples are never deleted. A batch whose answer was lost but whose two legs did commit is rebuilt as committed.
+
+Recovery leaves the per-channel 512-event and 512-batch limits intact. Once both stations answer again, a further `POST /recover` returns both channels' authoritative ownership within five seconds and the previously confirmed samples and pairs are readable through their original entry points.
+
 Storage nodes and administration endpoints are intended for a dedicated local network, with regular clients writing only through the router.
 
 Use Python 3.11 and standard-library SQLite. The unit suites use loopback HTTP, two real databases and two gateways sharing one routing database. The full demo requires Docker Compose and the cached `solo-lite-verifier:20261126-v3` image. Set `CHANNEL_IMAGE` to select another local Python 3.11 image with SQLite. Compose starts two SQLite service containers, the router and a load client on an internal network. Test data is synthetic and temporary.
