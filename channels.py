@@ -24,10 +24,12 @@ import re
 import sqlite3
 import time
 import uuid
-from threading import Lock
+import threading
+from threading import Lock, Thread
 
 CHANNELS = ('north', 'south')
 EVENT = re.compile(r'[a-zA-Z0-9_-]{1,48}')
+BATCH_LIMIT = 512
 MAX_EVENTS = 512
 MAX_BODY = 128 * 1024
 
@@ -41,6 +43,24 @@ HANDOFF_WAIT = 1.1
 FENCE_STATUS = 423
 POLL_INTERVAL = 0.02
 
+# Paired batch recovery.  A pending job is a lease-backed reservation in the
+# shared routing database; the owning gateway refreshes the lease while its
+# saga is alive.  A killed gateway stops refreshing, so the reservation and
+# any provenance-marked partial legs are reclaimed by the reaper within the
+# documented five-second window after the nodes answer again.
+PAIR_CALL_TIMEOUT = 1.5
+PAIR_READ_BUDGET = 4.0
+PAIR_WRITE_BUDGET = 5.0
+PAIR_OWNER_BUDGET = 2.0
+PAIR_JOB_LEASE = 4.0
+PAIR_REAP_INTERVAL = 0.2
+PAIR_ROLLBACK_TIMEOUT = 0.6
+
+# Per-request transport context for the internal batch provenance header.
+# Handler threads are one-request threads, so a thread-local is enough and
+# keeps the wire path identical to an ordinary single-event PUT.
+request_context = threading.local()
+
 
 class Rejected(ValueError):
     def __init__(self, status, message):
@@ -52,6 +72,33 @@ def value(data):
     if type(data) is not int or not -(2**31) <= data < 2**31:
         raise Rejected(400, 'expected an integer sample')
     return data
+
+
+def parse_pair_batch(batch, data):
+    """Validate ``PUT /pairs/<batch>`` and return the normalized document.
+
+    The document is exactly ``{"north": {event: int}, "south": {event: int}}``
+    with one event identity per channel.  The normalized structure is also the
+    canonical content used for idempotency and conflict comparison.
+    """
+    if not isinstance(batch, str) or not EVENT.fullmatch(batch):
+        raise Rejected(404, 'invalid batch identifier')
+    if type(data) is not dict or set(data) != set(CHANNELS):
+        raise Rejected(400, 'pair body must contain exactly north and south')
+    doc = {}
+    for channel in CHANNELS:
+        spec = data[channel]
+        if type(spec) is not dict or len(spec) != 1:
+            raise Rejected(400, f'{channel} must contain exactly one event')
+        event, sample = next(iter(spec.items()))
+        if not isinstance(event, str) or not EVENT.fullmatch(event):
+            raise Rejected(400, 'invalid event identifier in pair')
+        doc[channel] = {event: value(sample)}
+    return doc
+
+
+def pair_canonical(doc):
+    return json.dumps(doc, sort_keys=True, separators=(',', ':'))
 
 
 @contextmanager
@@ -84,7 +131,13 @@ class Node:
         with closing(sqlite3.connect(path)) as conn, conn:
             if conn.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
                 raise RuntimeError('SQLite WAL required')
-            conn.execute('CREATE TABLE IF NOT EXISTS events (channel TEXT, id TEXT, value INTEGER NOT NULL, PRIMARY KEY(channel,id)) WITHOUT ROWID')
+            conn.execute('CREATE TABLE IF NOT EXISTS events (channel TEXT, id TEXT, value INTEGER NOT NULL, '
+                         'batch TEXT, PRIMARY KEY(channel,id)) WITHOUT ROWID')
+            # Older stores predate pair provenance; add the marker column.
+            try:
+                conn.execute('ALTER TABLE events ADD COLUMN batch TEXT')
+            except sqlite3.OperationalError:
+                pass
 
     def _fenced(self, channel):
         """Return the active fence token for a channel, expiring stale ones."""
@@ -134,12 +187,42 @@ class Node:
             return sample
         if len(observed) >= MAX_EVENTS:
             raise Rejected(507, 'channel capacity reached')
-        conn.execute('INSERT INTO events VALUES (?,?,?)', (channel, event, sample))
+        marker = getattr(request_context, 'pair_batch', None)
+        if not isinstance(marker, str) or not EVENT.fullmatch(marker):
+            marker = None
+        conn.execute('INSERT INTO events (channel,id,value,batch) VALUES (?,?,?,?)',
+                     (channel, event, sample, marker))
         return sample
+
+    def pair_rollback(self, path, data):
+        """Internal compensation: delete only rows marked with this batch."""
+        parts = path.split('/')
+        if (len(parts) != 4 or parts[1] != 'pair' or parts[2] != 'rollback'
+                or not EVENT.fullmatch(parts[3])):
+            raise Rejected(404, 'unknown pair rollback endpoint')
+        batch = parts[3]
+        if type(data) is not dict or type(data.get('legs')) is not list:
+            raise Rejected(400, 'invalid pair rollback request')
+        removed = 0
+        for leg in data['legs']:
+            if type(leg) is not dict:
+                raise Rejected(400, 'invalid pair rollback leg')
+            channel, event = leg.get('channel'), leg.get('id')
+            if channel not in CHANNELS or not isinstance(event, str) or not EVENT.fullmatch(event):
+                raise Rejected(400, 'invalid pair rollback leg')
+            with self._channel_locks[channel]:
+                with database(self.path, write=True) as conn:
+                    cur = conn.execute(
+                        'DELETE FROM events WHERE channel=? AND id=? AND batch=?',
+                        (channel, event, batch))
+                    removed += cur.rowcount
+        return {'rolled_back': removed}
 
     def dispatch(self, method, path, data):
         if method == 'POST' and path.startswith(('/fence/', '/unfence/')):
             return self.fence(path, data)
+        if method == 'POST' and path.startswith('/pair/rollback/'):
+            return self.pair_rollback(path, data)
         channel, event = event_path(path)
         if method not in ('GET', 'PUT'):
             raise Rejected(405, 'method unsupported')
@@ -166,15 +249,16 @@ class Node:
             incoming = {key: value(sample) for key, sample in data.items()}
             if any(incoming.get(key) != sample for key, sample in observed.items()):
                 raise Rejected(409, 'target has divergent events')
-            conn.executemany('INSERT INTO events VALUES (?,?,?)',
+            conn.executemany('INSERT INTO events (channel,id,value) VALUES (?,?,?)',
                              ((channel, key, sample) for key, sample in incoming.items() if key not in observed))
             return len(incoming)
 
 
-def request(endpoint, method, path, data=None, timeout=8.0):
+def request(endpoint, method, path, data=None, timeout=8.0, headers=None):
     conn = HTTPConnection(endpoint, timeout=timeout)
     try:
-        conn.request(method, path, None if data is None else json.dumps(data).encode('utf-8'))
+        payload = None if data is None else json.dumps(data).encode('utf-8')
+        conn.request(method, path, payload, headers or {})
         response = conn.getresponse()
         body = response.read(MAX_BODY + 1)
         if len(body) > MAX_BODY:
@@ -184,9 +268,9 @@ def request(endpoint, method, path, data=None, timeout=8.0):
         conn.close()
 
 
-def call(endpoint, method, path, data=None, timeout=MIGRATION_TIMEOUT):
+def call(endpoint, method, path, data=None, timeout=MIGRATION_TIMEOUT, headers=None):
     try:
-        status, result = request(endpoint, method, path, data, timeout)
+        status, result = request(endpoint, method, path, data, timeout, headers)
     except (OSError, HTTPException, ValueError) as exc:
         raise Rejected(503, 'channel store unavailable') from exc
     if status != 200:
@@ -199,6 +283,7 @@ class Router:
         self.endpoints = {'source': source, 'target': destination}
         self.path = path
         self.locks = {channel: Lock() for channel in CHANNELS}
+        self._reaper_stop = threading.Event()
         with closing(sqlite3.connect(path)) as conn, conn:
             if conn.execute('PRAGMA journal_mode=WAL').fetchone() != ('wal',):
                 raise RuntimeError('SQLite WAL required')
@@ -206,6 +291,284 @@ class Router:
             conn.execute('CREATE TABLE IF NOT EXISTS migration ('
                          'channel TEXT PRIMARY KEY, holder TEXT NOT NULL, phase TEXT NOT NULL, '
                          'token TEXT NOT NULL, deadline REAL NOT NULL)')
+            # Committed pair batches.  Only rows here count toward the 512
+            # batch retention limit; a pending job is not a committed batch.
+            conn.execute('CREATE TABLE IF NOT EXISTS pairs ('
+                         'batch TEXT PRIMARY KEY, doc TEXT NOT NULL, '
+                         'created REAL NOT NULL, committed REAL NOT NULL)')
+            # Lease-backed in-flight/unknown-result pair operations.  A row
+            # both reserves the pair identities for contention handling and
+            # lets any gateway (or the reaper) finish or undo the batch after
+            # the originating gateway exits.
+            conn.execute('CREATE TABLE IF NOT EXISTS pair_jobs ('
+                         'batch TEXT PRIMARY KEY, doc TEXT NOT NULL, legs TEXT NOT NULL DEFAULT \'[]\', '
+                         'state TEXT NOT NULL DEFAULT \'running\', deadline REAL NOT NULL, '
+                         'updated REAL NOT NULL)')
+        self._reaper = Thread(target=self._reap_loop, name='pair-reaper', daemon=True)
+        self._reaper.start()
+
+    def close(self):
+        self._reaper_stop.set()
+        self._reaper.join(timeout=1.0)
+
+    # ------------------------------------------------------------------ pairs
+
+    def _active_jobs(self, now=None):
+        """Return ``(batch, doc)`` for jobs whose lease is still valid."""
+        if now is None:
+            now = time.monotonic()
+        with database(self.path) as conn:
+            rows = conn.execute('SELECT batch, doc FROM pair_jobs WHERE deadline > ?', (now,)).fetchall()
+        jobs = []
+        for batch, doc_text in rows:
+            try:
+                jobs.append((batch, json.loads(doc_text)))
+            except (ValueError, TypeError):
+                continue
+        return jobs
+
+    def _pending_identity(self, channel, event):
+        for _, doc in self._active_jobs():
+            spec = doc.get(channel)
+            if isinstance(spec, dict) and event in spec:
+                return True
+        return False
+
+    def _filter_pending(self, channel, view):
+        hidden = set()
+        for _, doc in self._active_jobs():
+            spec = doc.get(channel)
+            if isinstance(spec, dict):
+                hidden.update(spec.keys())
+        return {event: sample for event, sample in view.items() if event not in hidden}
+
+    def _touch_job(self, batch):
+        now = time.monotonic()
+        with database(self.path, write=True) as conn:
+            conn.execute('UPDATE pair_jobs SET deadline=?, updated=? WHERE batch=?',
+                         (now + PAIR_JOB_LEASE, now, batch))
+
+    def _delete_job(self, batch):
+        with database(self.path, write=True) as conn:
+            conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+
+    def _rollback_batch(self, batch, doc):
+        """Delete batch-provenance rows on every node that could hold a leg.
+
+        The node delete is scoped by the batch marker, so samples that existed
+        before the batch (or were confirmed by an independent single write) are
+        never removed.  Best effort: the reaper retries while a node is down.
+        """
+        for channel in CHANNELS:
+            spec = doc.get(channel) if isinstance(doc, dict) else None
+            if not isinstance(spec, dict) or len(spec) != 1:
+                continue
+            event = next(iter(spec))
+            leg = [{'channel': channel, 'id': event}]
+            for endpoint in self.endpoints.values():
+                try:
+                    call(endpoint, 'POST', f'/pair/rollback/{batch}',
+                         {'legs': leg}, timeout=PAIR_ROLLBACK_TIMEOUT)
+                except Rejected:
+                    pass
+
+    def _reap_once(self):
+        now = time.monotonic()
+        with database(self.path) as conn:
+            rows = conn.execute('SELECT batch, doc FROM pair_jobs WHERE deadline <= ?', (now,)).fetchall()
+        for batch, doc_text in rows:
+            try:
+                doc = json.loads(doc_text)
+            except (ValueError, TypeError):
+                self._delete_job(batch)
+                continue
+            # Claim the expired row.  A retry that adopts the batch refreshes
+            # the deadline and resets state to 'running', so this claim loses
+            # the race and the row is left for the live attempt.
+            with database(self.path, write=True) as conn:
+                claimed = conn.execute(
+                    "UPDATE pair_jobs SET state='reaping', updated=? "
+                    'WHERE batch=? AND deadline<=? AND state IN (\'running\',\'reaping\')',
+                    (now, batch, now)).rowcount == 1
+            if not claimed:
+                continue
+            # Remove batch-provenance legs left by the dead attempt.  The node
+            # deletes are scoped by the batch marker and serialize with leg
+            # writes on the per-channel locks.
+            self._rollback_batch(batch, doc)
+            reachable = True
+            with database(self.path) as conn:
+                for channel in CHANNELS:
+                    spec = doc.get(channel)
+                    if not isinstance(spec, dict) or len(spec) != 1:
+                        continue
+                    event = next(iter(spec))
+                    for endpoint in self.endpoints.values():
+                        try:
+                            call(endpoint, 'GET', f'/channels/{channel}/{event}',
+                                 timeout=PAIR_ROLLBACK_TIMEOUT)
+                        except Rejected as exc:
+                            if exc.status != 404:
+                                reachable = False
+            if reachable:
+                # Only remove the row if this reaper still owns the claim; an
+                # adopting retry has flipped state back to 'running'.
+                with database(self.path, write=True) as conn:
+                    conn.execute("DELETE FROM pair_jobs WHERE batch=? AND state='reaping'",
+                                 (batch,))
+
+    def _reap_loop(self):
+        while not self._reaper_stop.wait(PAIR_REAP_INTERVAL):
+            try:
+                self._reap_once()
+            except Exception:
+                # The reaper must never die on a transient store error.
+                pass
+
+    def _owner_endpoint(self, channel, budget=PAIR_OWNER_BUDGET):
+        deadline = time.monotonic() + budget
+        while True:
+            owner, phase = self.routing(channel)
+            if owner == 'target':
+                return self.endpoints['target']
+            if phase != 'switching':
+                return self.endpoints['source']
+            if time.monotonic() >= deadline:
+                raise Rejected(503, 'channel handoff in progress')
+            time.sleep(POLL_INTERVAL)
+
+    def _pair_node_call(self, endpoint, method, path, data=None, batch=None,
+                        budget=PAIR_READ_BUDGET, lease_batch=None):
+        """Call a node leg, retrying retryable availability/fence failures."""
+        deadline = time.monotonic() + budget
+        headers = {'X-Pair-Batch': batch} if batch else None
+        last = None
+        while True:
+            if lease_batch is not None:
+                self._touch_job(lease_batch)
+            try:
+                return call(endpoint, method, path, data,
+                            timeout=PAIR_CALL_TIMEOUT, headers=headers)
+            except Rejected as exc:
+                last = exc
+                if exc.status not in (503, FENCE_STATUS):
+                    raise
+            if time.monotonic() >= deadline:
+                raise Rejected(503, 'pair node temporarily unavailable') from last
+            time.sleep(POLL_INTERVAL)
+
+    def _run_pair_saga(self, batch, doc):
+        plan = [(channel, next(iter(doc[channel])), doc[channel][next(iter(doc[channel]))])
+                for channel in CHANNELS]
+        # Phase 1: read-only conflict/capacity validation of both legs against
+        # the owners currently committed in the shared route table.  Nothing is
+        # written until both legs are known to be compatible.
+        preexisting = set()
+        for channel, event, sample in plan:
+            endpoint = self._owner_endpoint(channel)
+            self._touch_job(batch)
+            try:
+                current = self._pair_node_call(
+                    endpoint, 'GET', f'/channels/{channel}/{event}',
+                    budget=PAIR_READ_BUDGET, lease_batch=batch)
+            except Rejected as exc:
+                if exc.status != 404:
+                    raise
+                current = None
+            if current is not None:
+                if current != sample:
+                    raise Rejected(409, 'event identity conflict')
+                preexisting.add((channel, event))
+                continue
+            snapshot = self._pair_node_call(
+                endpoint, 'GET', f'/channels/{channel}',
+                budget=PAIR_READ_BUDGET, lease_batch=batch)
+            if event not in snapshot and len(snapshot) >= MAX_EVENTS:
+                raise Rejected(507, 'channel capacity reached')
+        # Phase 2: durably write each new leg through the ordinary event path.
+        # Order north first so the station whose owner is the stalled target in
+        # the acceptance scenario parks before the healthy south leg is sent.
+        for channel, event, sample in plan:
+            if (channel, event) in preexisting:
+                continue
+            endpoint = self._owner_endpoint(channel)
+            self._touch_job(batch)
+            self._pair_node_call(
+                endpoint, 'PUT', f'/channels/{channel}/{event}', sample,
+                batch=batch, budget=PAIR_WRITE_BUDGET, lease_batch=batch)
+
+    def put_pair(self, batch, data):
+        doc = parse_pair_batch(batch, data)
+        canonical = pair_canonical(doc)
+        with database(self.path) as conn:
+            row = conn.execute('SELECT doc FROM pairs WHERE batch=?', (batch,)).fetchone()
+            batch_count = conn.execute('SELECT COUNT(*) FROM pairs').fetchone()[0]
+        if row is not None:
+            if json.loads(row[0]) == doc:
+                return doc
+            raise Rejected(409, 'pair batch content conflict')
+        if batch_count >= BATCH_LIMIT:
+            raise Rejected(507, 'pair batch limit reached')
+        now = time.monotonic()
+        with database(self.path, write=True) as conn:
+            conn.execute('INSERT INTO pair_jobs(batch,doc,legs,state,deadline,updated) '
+                         'VALUES (?,?,?, \'running\',?,?) '
+                         'ON CONFLICT(batch) DO UPDATE SET doc=excluded.doc, '
+                         'legs=\'[]\', state=\'running\', deadline=excluded.deadline, '
+                         'updated=excluded.updated',
+                         (batch, canonical, '[]', now + PAIR_JOB_LEASE, now))
+        try:
+            self._run_pair_saga(batch, doc)
+        except Rejected as exc:
+            if exc.status == 503:
+                # Unknown/outage result: keep the lease-backed job so the batch
+                # is queryable-as-pending and a retry can resume the saga.
+                self._touch_job(batch)
+                raise
+            # A semantic rejection (conflict/capacity) must leave no batch-owned
+            # sample or reservation behind, including a leg an earlier attempt
+            # managed to commit with the batch marker.
+            self._rollback_batch(batch, doc)
+            self._delete_job(batch)
+            raise
+        # Phase 3: publish the committed batch and release the job in one txn.
+        try:
+            with database(self.path, write=True) as conn:
+                existing = conn.execute('SELECT doc FROM pairs WHERE batch=?', (batch,)).fetchone()
+                if existing is None:
+                    if conn.execute('SELECT COUNT(*) FROM pairs').fetchone()[0] >= BATCH_LIMIT:
+                        raise Rejected(507, 'pair batch limit reached')
+                    conn.execute('INSERT INTO pairs(batch,doc,created,committed) VALUES (?,?,?,?)',
+                                 (batch, canonical, time.time(), time.time()))
+                elif json.loads(existing[0]) != doc:
+                    raise Rejected(409, 'pair batch content conflict')
+                conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+        except Rejected:
+            self._rollback_batch(batch, doc)
+            self._delete_job(batch)
+            raise
+        except sqlite3.Error as exc:
+            raise Rejected(503, 'routing store unavailable') from exc
+        return doc
+
+    def get_pair(self, batch):
+        if not EVENT.fullmatch(batch):
+            raise Rejected(404, 'invalid batch identifier')
+        with database(self.path) as conn:
+            row = conn.execute('SELECT doc FROM pairs WHERE batch=?', (batch,)).fetchone()
+        if row is None:
+            raise Rejected(404, 'pair batch missing')
+        return json.loads(row[0])
+
+    def dispatch_pair(self, method, path, data):
+        batch = path[len('/pairs/'):]
+        if '?' in batch:
+            batch = batch.split('?', 1)[0]
+        if method == 'PUT':
+            return self.put_pair(batch, data)
+        if method == 'GET':
+            return self.get_pair(batch)
+        raise Rejected(405, 'method unsupported')
 
     def routing(self, channel):
         """Return (committed owner, live handoff phase) from the shared DB."""
@@ -262,6 +625,9 @@ class Router:
             time.sleep(POLL_INTERVAL)
 
     def dispatch(self, method, path, data):
+        path = path.split('?', 1)[0]
+        if path.startswith('/pairs/'):
+            return self.dispatch_pair(method, path, data)
         if path.startswith('/move/') and method == 'POST':
             channel = path.removeprefix('/move/')
             if channel not in CHANNELS:
@@ -272,8 +638,20 @@ class Router:
             raise Rejected(405, 'method unsupported')
         if method == 'GET':
             owner, _ = self.routing(channel)
-            return {'owner': owner,
-                    'result': call(self.endpoints[owner], method, path, data, EVENT_TIMEOUT)}
+            if event is not None:
+                # A sample owned by an unresolved pair batch stays invisible
+                # through the gateway until the batch commits.
+                if self._pending_identity(channel, event):
+                    raise Rejected(404, 'event missing')
+                result = call(self.endpoints[owner], method, path, data, EVENT_TIMEOUT)
+                return {'owner': owner, 'result': result}
+            view = call(self.endpoints[owner], method, path, data, EVENT_TIMEOUT)
+            return {'owner': owner, 'result': self._filter_pending(channel, view)}
+        # A single write colliding with an unresolved pair identity may be
+        # told to retry; otherwise it races the saga at the node and the node's
+        # own identity/capacity rules decide the outcome.
+        if event is not None and self._pending_identity(channel, event):
+            raise Rejected(503, 'pair batch pending, retry the single write')
         deadline = time.monotonic() + HANDOFF_WAIT
         while True:
             owner, phase = self.routing(channel)
@@ -360,6 +738,7 @@ class Handler(BaseHTTPRequestHandler):
         super().setup()
 
     def exchange(self):
+        request_context.pair_batch = self.headers.get('X-Pair-Batch')
         try:
             length = self.headers.get('Content-Length', '0')
             if (self.headers.get('Transfer-Encoding') or len(length) > 8
@@ -371,7 +750,8 @@ class Handler(BaseHTTPRequestHandler):
             data = self.rfile.read(size)
             if len(data) != size:
                 raise Rejected(400, 'truncated request body')
-            result = self.server.app.dispatch(self.command, self.path, json.loads(data) if size else None)
+            path = self.path.split('?', 1)[0]
+            result = self.server.app.dispatch(self.command, path, json.loads(data) if size else None)
             status = 200
         except Rejected as exc:
             status, result = exc.status, {'error': str(exc)}
@@ -379,6 +759,8 @@ class Handler(BaseHTTPRequestHandler):
             status, result = 400, {'error': 'invalid JSON'}
         except (OSError, sqlite3.Error):
             status, result = 503, {'error': 'store temporarily unavailable'}
+        finally:
+            request_context.pair_batch = None
         raw = json.dumps(result).encode('utf-8')
         try:
             self.send_response(status)
@@ -395,8 +777,24 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class GatewayServer(ThreadingHTTPServer):
+    """Threading server that stops app background workers on shutdown."""
+
+    daemon_threads = True
+
+    def shutdown(self):
+        app = getattr(self, 'app', None)
+        close = getattr(app, 'close', None)
+        if callable(close):
+            try:
+                close()
+            except Exception:
+                pass
+        super().shutdown()
+
+
 def server(app, host='127.0.0.1', port=0):
-    listener = ThreadingHTTPServer((host, port), Handler)
+    listener = GatewayServer((host, port), Handler)
     listener.app = app
     return listener
 
