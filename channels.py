@@ -28,7 +28,7 @@ import time
 import uuid
 import zlib
 import threading
-from threading import Lock, Thread
+from threading import Lock, Thread, current_thread
 
 CHANNELS = ('north', 'south')
 EVENT = re.compile(r'[a-zA-Z0-9_-]{1,48}')
@@ -101,6 +101,24 @@ REPLAY_CLASSIFY_TIMEOUT = 0.8
 # trips in parallel drain 36 new samples in well under the two-second
 # readability window without bursting the station accept queue.
 REPLAY_CHANNEL_WORKERS = 8
+
+# Store-and-forward intake receipts (PUT /intake/<ticket>).  A accepted
+# receipt is one durable row in the shared routing database; a dispatcher
+# thread in every gateway delivers pending rows through the ordinary
+# per-channel event path to the channel's current authoritative station.
+# Same (channel, event) chains are linearized by the durable enqueue seq, and
+# each station keeps a durable intake_records attribution row atomically
+# with a creating insert so a lost answer is still settled as ``stored``
+# after both gateways restart.
+INTAKE_LIMIT = 128
+INTAKE_SCAN_INTERVAL = 0.05
+INTAKE_CALL_TIMEOUT = 0.8
+INTAKE_READ_TIMEOUT = 0.8
+INTAKE_OWNER_BUDGET = 1.2
+INTAKE_BACKOFF_START = 0.1
+INTAKE_BACKOFF_MAX = 1.0
+INTAKE_CLOSE_JOIN = 2.0
+INTAKE_TERMINAL_STATES = ('stored', 'duplicate', 'conflict', 'full')
 
 # Per-request transport context for the internal batch provenance header.
 # Handler threads are one-request threads, so a thread-local is enough and
@@ -355,6 +373,16 @@ class Node:
                          'event TEXT NOT NULL, value INTEGER NOT NULL, '
                          'doc TEXT NOT NULL, updated REAL NOT NULL, '
                          'PRIMARY KEY(batch, channel)) WITHOUT ROWID')
+            # One durable attribution row per intake ticket whose marked
+            # delivery performed the creating insert, written in the same
+            # transaction as the event.  A pre-existing same-value event never
+            # creates this row, so after a lost ack / gateway restart the
+            # dispatcher can still tell this receipt's first persistence
+            # (stored) from a sample that already existed (duplicate).
+            conn.execute('CREATE TABLE IF NOT EXISTS intake_records ('
+                         'ticket TEXT PRIMARY KEY, channel TEXT NOT NULL, '
+                         'event TEXT NOT NULL, value INTEGER NOT NULL, '
+                         'updated REAL NOT NULL) WITHOUT ROWID')
 
     def _fenced(self, channel):
         """Return the active fence token for a channel, expiring stale ones."""
@@ -410,6 +438,17 @@ class Node:
                 marker = None
             conn.execute('INSERT INTO events (channel,id,value,batch) VALUES (?,?,?,?)',
                          (channel, event, sample, marker))
+            intake_ticket = getattr(request_context, 'intake_ticket', None)
+            if isinstance(intake_ticket, str) and EVENT.fullmatch(intake_ticket):
+                # Same transaction as the creating insert: if the answer is
+                # lost and the gateway dies, the ticket still has durable
+                # proof that this delivery first persisted the event.
+                conn.execute(
+                    'INSERT INTO intake_records(ticket,channel,event,value,updated) '
+                    'VALUES (?,?,?,?,?) ON CONFLICT(ticket) DO UPDATE SET '
+                    'channel=excluded.channel, event=excluded.event, '
+                    'value=excluded.value, updated=excluded.updated',
+                    (intake_ticket, channel, event, sample, time.time()))
             result = sample
         # A pair leg carries its batch marker and the canonical two-station
         # document.  The evidence row is upserted in the same transaction as
@@ -518,6 +557,23 @@ class Node:
                 'value': sample, 'doc': doc}
         return records
 
+    def intake_record(self, path):
+        """Return the durable attribution row for one intake ticket."""
+        parts = path.split('/')
+        if len(parts) != 3 or parts[1] != 'intake-records':
+            raise Rejected(404, 'unknown intake record endpoint')
+        ticket = parts[2]
+        if not EVENT.fullmatch(ticket):
+            raise Rejected(404, 'intake record missing')
+        with database(self.path) as conn:
+            row = conn.execute(
+                'SELECT ticket, channel, event, value FROM intake_records '
+                'WHERE ticket=?', (ticket,)).fetchone()
+        if row is None:
+            raise Rejected(404, 'intake record missing')
+        return {'ticket': row[0], 'channel': row[1],
+                'event': row[2], 'value': row[3]}
+
     def marked_events(self, path):
         """Return events still carrying an unresolved batch marker per channel."""
         if path != '/marked-events':
@@ -561,6 +617,10 @@ class Node:
             if method != 'GET':
                 raise Rejected(405, 'method unsupported')
             return self.marked_events(path)
+        if path.startswith('/intake-records/'):
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.intake_record(path)
         if path == '/diag/info':
             if method != 'GET':
                 raise Rejected(405, 'method unsupported')
@@ -662,19 +722,51 @@ class Router:
             # it itself.
             conn.execute('CREATE TABLE IF NOT EXISTS node_state ('
                          'node TEXT PRIMARY KEY, reachable INTEGER NOT NULL, updated REAL NOT NULL)')
+            # Store-and-forward intake receipts.  Every accepted ticket is one
+            # row; ``seq`` is the durable enqueue order that linearizes same
+            # (channel, event) chains across the two gateways.  ``state`` is
+            # pending or one of the fixed terminal outcomes and ``status`` is
+            # the HTTP code a retry/GET must answer with.  Retire deletes the
+            # row, releasing both the 128-ticket accounting and the ticket id.
+            conn.execute('CREATE TABLE IF NOT EXISTS intake_tickets ('
+                         'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+                         'ticket TEXT NOT NULL UNIQUE, '
+                         'channel TEXT NOT NULL, event TEXT NOT NULL, '
+                         'value INTEGER NOT NULL, canonical TEXT NOT NULL, '
+                         'state TEXT NOT NULL DEFAULT \'pending\', '
+                         'status INTEGER NOT NULL DEFAULT 202, '
+                         'created REAL NOT NULL, updated REAL NOT NULL)')
         self._reaper = Thread(target=self._reap_loop, name='pair-reaper', daemon=True)
         self._enroller = Thread(target=self._enroll_loop, name='route-enroller', daemon=True)
         self._liveness = Thread(target=self._liveness_loop, name='node-liveness', daemon=True)
+        # Intake dispatcher state.  Workers are daemon threads (one per
+        # pending ticket this gateway is driving); the shared database plus
+        # atomic terminal transitions and station evidence make duplicate
+        # driving by the two gateways safe.
+        self._intake_stop = threading.Event()
+        self._intake_active = set()
+        self._intake_threads = set()
+        self._intake_threads_lock = Lock()
+        self._intake_scheduler = Thread(
+            target=self._intake_loop, name='intake-dispatcher', daemon=True)
         self._bootstrap()
         self._reaper.start()
         self._enroller.start()
         self._liveness.start()
+        self._intake_scheduler.start()
 
     def close(self):
         self._reaper_stop.set()
         self._reaper.join(timeout=1.0)
         self._enroller.join(timeout=1.0)
         self._liveness.join(timeout=1.0)
+        self._intake_stop.set()
+        self._intake_scheduler.join(timeout=1.0)
+        with self._intake_threads_lock:
+            intake_threads = list(self._intake_threads)
+        deadline = time.monotonic() + INTAKE_CLOSE_JOIN
+        for thread in intake_threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
 
     # --------------------------------------------------------- enrollment
 
@@ -1325,6 +1417,286 @@ class Router:
             return self.get_pair(batch)
         raise Rejected(405, 'method unsupported')
 
+    # ------------------------------------------------------------- intake
+
+    def dispatch_intake(self, method, path, data):
+        """Route ``/intake/<ticket>`` and ``/intake/<ticket>/retire``.
+
+        Success answers are ``(http_status, body)`` tuples so the handler can
+        emit 202 for a pending receipt and 200 for every fixed terminal state.
+        """
+        rest = path[len('/intake/'):]
+        if not rest:
+            raise Rejected(404, 'unknown intake endpoint')
+        parts = rest.split('/')
+        if len(parts) == 1:
+            ticket = parts[0]
+            if method == 'PUT':
+                return self.put_intake(ticket, data)
+            if method == 'GET':
+                return self.get_intake(ticket)
+            raise Rejected(405, 'method unsupported')
+        if len(parts) == 2 and parts[1] == 'retire':
+            ticket = parts[0]
+            if method == 'POST':
+                return self.retire_intake(ticket)
+            raise Rejected(405, 'method unsupported')
+        raise Rejected(404, 'unknown intake endpoint')
+
+    @staticmethod
+    def _parse_intake_body(data):
+        if type(data) is not dict:
+            raise Rejected(400, 'intake body must be a JSON object')
+        channel = data.get('channel')
+        event = data.get('event')
+        if channel not in CHANNELS:
+            raise Rejected(400, 'invalid intake channel')
+        if not isinstance(event, str) or not EVENT.fullmatch(event):
+            raise Rejected(400, 'invalid intake event identifier')
+        sample = value(data.get('value'))
+        canonical = pair_canonical(
+            {'channel': channel, 'event': event, 'value': sample})
+        return channel, event, sample, canonical
+
+    def _intake_row(self, ticket):
+        with database(self.path) as conn:
+            return conn.execute(
+                'SELECT channel, event, value, canonical, state, status '
+                'FROM intake_tickets WHERE ticket=?', (ticket,)).fetchone()
+
+    def put_intake(self, ticket, data):
+        if not isinstance(ticket, str) or not EVENT.fullmatch(ticket):
+            raise Rejected(400, 'invalid intake ticket identifier')
+        channel, event, sample, canonical = self._parse_intake_body(data)
+        row = self._intake_row(ticket)
+        if row is not None:
+            # Same id retries never append another delivery: the persisted
+            # content decides idempotency and the persisted state/code is
+            # returned verbatim (202 pending, 200 terminal).
+            if row[3] != canonical:
+                raise Rejected(409, 'intake ticket content conflict')
+            return row[5], {'state': row[4]}
+        now = time.time()
+        try:
+            with database(self.path, write=True) as conn:
+                # The limit counts every retained row: pending plus all four
+                # terminal states.  Retire deletes rows, so freed slots are
+                # immediately reusable for new ids.
+                count = conn.execute(
+                    'SELECT COUNT(*) FROM intake_tickets').fetchone()[0]
+                if count >= INTAKE_LIMIT:
+                    raise Rejected(507, 'intake ticket limit reached')
+                conn.execute(
+                    'INSERT INTO intake_tickets(ticket,channel,event,value,'
+                    'canonical,state,status,created,updated) '
+                    "VALUES (?,?,?,?,?,'pending',202,?,?)",
+                    (ticket, channel, event, sample, canonical, now, now))
+        except sqlite3.IntegrityError:
+            # A concurrent insert of the same ticket won the unique index on
+            # another gateway/request; answer from the committed row.
+            row = self._intake_row(ticket)
+            if row is None:
+                raise Rejected(503, 'intake routing store unavailable')
+            if row[3] != canonical:
+                raise Rejected(409, 'intake ticket content conflict')
+            return row[5], {'state': row[4]}
+        return 202, {'state': 'pending'}
+
+    def get_intake(self, ticket):
+        if not isinstance(ticket, str) or not EVENT.fullmatch(ticket):
+            raise Rejected(404, 'intake ticket missing')
+        row = self._intake_row(ticket)
+        if row is None:
+            raise Rejected(404, 'intake ticket missing')
+        return row[5], {'state': row[4]}
+
+    def retire_intake(self, ticket):
+        if not isinstance(ticket, str) or not EVENT.fullmatch(ticket):
+            raise Rejected(404, 'intake ticket missing')
+        with database(self.path, write=True) as conn:
+            row = conn.execute(
+                'SELECT state FROM intake_tickets WHERE ticket=?',
+                (ticket,)).fetchone()
+            if row is None:
+                raise Rejected(404, 'intake ticket missing')
+            if row[0] == 'pending':
+                raise Rejected(409, 'intake ticket is still pending')
+            conn.execute('DELETE FROM intake_tickets WHERE ticket=?', (ticket,))
+        return 200, {}
+
+    # ----------------------------------------------------- intake delivery
+
+    def _intake_loop(self):
+        # Scan immediately on start so a reopened gateway resumes queued
+        # receipts without waiting out the poll interval.
+        while not self._intake_stop.is_set():
+            try:
+                self._intake_scan()
+            except Exception:
+                # The dispatcher must never die on a transient store error.
+                pass
+            self._intake_stop.wait(INTAKE_SCAN_INTERVAL)
+
+    def _intake_scan(self):
+        if self._intake_stop.is_set():
+            return
+        with database(self.path) as conn:
+            rows = conn.execute(
+                'SELECT seq, ticket, channel, event, value FROM intake_tickets '
+                "WHERE state='pending' ORDER BY seq").fetchall()
+            candidates = []
+            for seq, ticket, channel, event, sample in rows:
+                if ticket in self._intake_active:
+                    continue
+                # Per-(channel, event) FIFO across both gateways, judged by
+                # the durable enqueue seq: a later same-key receipt cannot be
+                # dispatched while an earlier one is still unresolved, so it
+                # can never preempt the event identity.
+                earlier = conn.execute(
+                    'SELECT COUNT(*) FROM intake_tickets '
+                    'WHERE channel=? AND event=? AND seq<? AND state=\'pending\'',
+                    (channel, event, seq)).fetchone()[0]
+                if earlier:
+                    continue
+                candidates.append((ticket, channel, event, sample))
+        for ticket, channel, event, sample in candidates:
+            if self._intake_stop.is_set() or ticket in self._intake_active:
+                continue
+            self._intake_active.add(ticket)
+            thread = Thread(
+                target=self._run_intake,
+                args=(ticket, channel, event, sample),
+                name=f'intake-{ticket[:24]}', daemon=True)
+            with self._intake_threads_lock:
+                self._intake_threads.add(thread)
+            thread.start()
+
+    def _run_intake(self, ticket, channel, event, value):
+        try:
+            backoff = INTAKE_BACKOFF_START
+            while not self._intake_stop.is_set():
+                try:
+                    outcome = self._intake_attempt(
+                        ticket, channel, event, value)
+                except Exception:
+                    outcome = None
+                if outcome in INTAKE_TERMINAL_STATES:
+                    self._intake_set_terminal(ticket, outcome)
+                    return
+                self._intake_stop.wait(backoff)
+                backoff = min(backoff * 2, INTAKE_BACKOFF_MAX)
+        finally:
+            self._intake_active.discard(ticket)
+            with self._intake_threads_lock:
+                self._intake_threads.discard(current_thread())
+
+    def _intake_set_terminal(self, ticket, state):
+        # CAS on pending: two gateways may drive the same receipt, but only
+        # the pending->terminal transition is ever recorded and the state is
+        # fixed once queryable.
+        with database(self.path, write=True) as conn:
+            conn.execute(
+                'UPDATE intake_tickets SET state=?, status=200, updated=? '
+                "WHERE ticket=? AND state='pending'",
+                (state, time.time(), ticket))
+
+    def _intake_endpoint(self, channel):
+        """Current authoritative station endpoint, riding out a switch."""
+        deadline = time.monotonic() + INTAKE_OWNER_BUDGET
+        while True:
+            owner, phase = self.routing(channel)
+            if owner in self.endpoints and phase != 'switching':
+                return self.endpoints[owner]
+            if time.monotonic() >= deadline:
+                raise Rejected(503, 'intake channel owner unavailable')
+            time.sleep(POLL_INTERVAL)
+
+    def _intake_get_value(self, endpoint, channel, event):
+        try:
+            return call(endpoint, 'GET', f'/channels/{channel}/{event}',
+                        timeout=INTAKE_READ_TIMEOUT)
+        except Rejected as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def _intake_get_record(self, endpoint, ticket):
+        try:
+            return call(endpoint, 'GET', f'/intake-records/{ticket}',
+                        timeout=INTAKE_READ_TIMEOUT)
+        except Rejected as exc:
+            if exc.status == 404:
+                return None
+            raise
+
+    def _intake_find_record(self, ticket, endpoint):
+        """Return this ticket's durable creating-write evidence on the current
+        authoritative station, or ``None`` when it has no such row.
+
+        Only the channel's committed owner is consulted: a ticket always
+        delivers to that owner, and probing the other (possibly silent)
+        station would let a stalled channel delay healthy channels' tickets.
+        A lost-answer retry against the same owner finds the atomic evidence.
+        """
+        return self._intake_get_record(endpoint, ticket)
+
+    def _intake_attempt(self, ticket, channel, event, value):
+        endpoint = self._intake_endpoint(channel)
+        # 1. Unknown-answer reconciliation.  If the marked delivery's creating
+        #    insert (and its intake_records row) already committed, the receipt
+        #    is ``stored`` even when the gateway never received the ack or the
+        #    gateways were restarted.  A transport failure here raises and the
+        #    worker retries.
+        record = self._intake_find_record(ticket, endpoint)
+        if record is not None:
+            current = self._intake_get_value(endpoint, channel, event)
+            if current == value:
+                return 'stored'
+            if current is not None:
+                return 'conflict'
+        # 2. Classify against the current authoritative station before writing.
+        #    A same-value row that predates this delivery is ``duplicate``; a
+        #    different value is the station rejection ``conflict``.  Two
+        #    gateways may drive the same ticket concurrently, so a same-value
+        #    read is re-checked against this ticket's creating evidence: if a
+        #    concurrent driver's marked insert just committed it, the ticket
+        #    is still ``stored``, never ``duplicate``.
+        current = self._intake_get_value(endpoint, channel, event)
+        if current is not None:
+            if current == value:
+                if self._intake_find_record(ticket, endpoint) is not None:
+                    return 'stored'
+                return 'duplicate'
+            return 'conflict'
+        # 3. Deliver through the ordinary single-event path (routing, fence,
+        #    pair-contention and reachability rules all apply) carrying the
+        #    ticket provenance header.  The station atomically records
+        #    intake_records only for the creating insert.
+        try:
+            self.dispatch('PUT', f'/channels/{channel}/{event}', value,
+                          write_timeout=INTAKE_CALL_TIMEOUT,
+                          headers={'X-Intake-Ticket': ticket})
+        except Rejected as exc:
+            if exc.status == 409:
+                return 'conflict'
+            if exc.status == 507:
+                return 'full'
+            # 503/423, transport timeouts and outages stay pending; the next
+            # attempt's record reconciliation settles a committed-but-unknown
+            # write as stored rather than re-classifying it as duplicate.
+            return None
+        # 4. The write answered.  Evidence proves this ticket created the row;
+        #    without it the PUT joined a same-value row that won the race.
+        record = self._intake_find_record(ticket, endpoint)
+        if record is not None:
+            return 'stored'
+        current = self._intake_get_value(endpoint, channel, event)
+        if current == value:
+            return 'duplicate'
+        if current is not None:
+            return 'conflict'
+        return None
+
     def routing(self, channel):
         """Return (committed owner, live handoff phase) from the shared DB."""
         with database(self.path) as conn:
@@ -1403,11 +1775,14 @@ class Router:
                 raise Rejected(503, 'channel handoff in progress')
             time.sleep(POLL_INTERVAL)
 
-    def dispatch(self, method, path, data, write_timeout=EVENT_TIMEOUT):
+    def dispatch(self, method, path, data, write_timeout=EVENT_TIMEOUT,
+                 headers=None):
         path = path.split('?', 1)[0]
         if path == '/recover' and method == 'POST':
             return self.recover()
         self._gate_serving(method, path)
+        if path.startswith('/intake/'):
+            return self.dispatch_intake(method, path, data)
         if path.startswith('/pairs/'):
             return self.dispatch_pair(method, path, data)
         if path.startswith('/move/') and method == 'POST':
@@ -1453,14 +1828,14 @@ class Router:
                 raise Rejected(503, 'channel owner temporarily unavailable')
             if owner == 'target':
                 result = call(self.endpoints['target'], method, path, data,
-                              write_timeout)
+                              write_timeout, headers=headers)
                 return {'owner': 'target', 'result': result}
             if phase == 'switching':
                 self.wait_handoff(channel, deadline)
                 continue
             try:
                 result = call(self.endpoints['source'], method, path, data,
-                              write_timeout)
+                              write_timeout, headers=headers)
                 return {'owner': 'source', 'result': result}
             except Rejected as exc:
                 if exc.status != FENCE_STATUS:
@@ -1667,6 +2042,7 @@ class Handler(BaseHTTPRequestHandler):
     def exchange(self):
         request_context.pair_batch = self.headers.get('X-Pair-Batch')
         request_context.pair_doc = self.headers.get('X-Pair-Doc')
+        request_context.intake_ticket = self.headers.get('X-Intake-Ticket')
         try:
             length = self.headers.get('Content-Length', '0')
             if (self.headers.get('Transfer-Encoding') or len(length) > 8
@@ -1680,6 +2056,7 @@ class Handler(BaseHTTPRequestHandler):
                 raise Rejected(400, 'truncated request body')
             path = self.path.split('?', 1)[0]
             replay_app = getattr(self.server.app, 'replay', None)
+            status = 200
             if path == '/replay' and callable(replay_app):
                 # Binary framed packet is gateway-only; the body is opaque
                 # octet stream, not JSON, and Router.replay owns the mapping.
@@ -1687,9 +2064,16 @@ class Handler(BaseHTTPRequestHandler):
                     raise Rejected(405, 'method unsupported')
                 result = replay_app(data)
             else:
-                result = self.server.app.dispatch(
+                reply = self.server.app.dispatch(
                     self.command, path, json.loads(data) if size else None)
-            status = 200
+                # Intake handlers answer with an explicit HTTP status
+                # (202 pending vs 200 terminal); every other dispatch returns
+                # a plain JSON body and keeps the default 200.
+                if (isinstance(reply, tuple) and len(reply) == 2
+                        and isinstance(reply[0], int)):
+                    status, result = reply
+                else:
+                    status, result = 200, reply
         except Rejected as exc:
             status, result = exc.status, {'error': str(exc)}
         except (ValueError, RecursionError):
@@ -1699,6 +2083,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             request_context.pair_batch = None
             request_context.pair_doc = None
+            request_context.intake_ticket = None
         raw = json.dumps(result).encode('utf-8')
         try:
             self.send_response(status)
@@ -1709,7 +2094,7 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:
             pass
 
-    do_GET = do_PUT = do_POST = exchange
+    do_GET = do_PUT = do_POST = do_DELETE = do_PATCH = exchange
 
     def log_message(self, *_):
         pass
