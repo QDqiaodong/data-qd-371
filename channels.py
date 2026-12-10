@@ -16,6 +16,7 @@ served by the new owner, so no confirmed event is lost, duplicated or moved
 with a changed value.
 """
 import argparse
+import os
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPException
@@ -120,10 +121,55 @@ INTAKE_BACKOFF_MAX = 1.0
 INTAKE_CLOSE_JOIN = 2.0
 INTAKE_TERMINAL_STATES = ('stored', 'duplicate', 'conflict', 'full')
 
+# Continuous sampling subscriptions (``GET /feed/<reader>`` and
+# ``POST /feed/<reader>/ack``).  Two fixed analyst groups each get their own
+# durable head pointer over one shared, append-only log of delivered items.
+# Every ordinary single PUT, successful ``/pairs`` commit and accepted
+# ``/replay`` frame that creates a new sample appends (or, for a pair, one
+# item covering the whole batch's new samples).  Each new sample occupies one
+# backlog slot until BOTH groups have acknowledged its item; reservations made
+# while a reported item is unresolved count as well, so an in-flight pair can
+# never overcommit the backlog.  ``CHANNEL_FEED_LIMIT`` is the shared
+# deployable backlog cap read from the environment with a documented default.
+FEED_READERS = ('science', 'audit')
+FEED_LIMIT_DEFAULT = 128
+FEED_LIMIT_MIN = 1
+FEED_LIMIT_MAX = 1024
+# Header carrying the feed token on the ordinary per-event write so a station
+# records durable proof of which delivery created an event, the same pattern
+# the intake provenance header uses for the same lost-answer window.
+FEED_TOKEN_HEADER = 'X-Feed-Token'
+
+
+def feed_limit_from_env():
+    """Read and validate the shared ``CHANNEL_FEED_LIMIT`` deployable."""
+    raw = os.environ.get('CHANNEL_FEED_LIMIT')
+    if raw is None or raw == '':
+        return FEED_LIMIT_DEFAULT
+    try:
+        limit = int(raw)
+    except (TypeError, ValueError):
+        raise RuntimeError(
+            f'CHANNEL_FEED_LIMIT must be an integer between '
+            f'{FEED_LIMIT_MIN} and {FEED_LIMIT_MAX}')
+    if not FEED_LIMIT_MIN <= limit <= FEED_LIMIT_MAX:
+        raise RuntimeError(
+            f'CHANNEL_FEED_LIMIT must be between {FEED_LIMIT_MIN} '
+            f'and {FEED_LIMIT_MAX}')
+    return limit
+
 # Per-request transport context for the internal batch provenance header.
 # Handler threads are one-request threads, so a thread-local is enough and
 # keeps the wire path identical to an ordinary single-event PUT.
 request_context = threading.local()
+
+
+def current_feed_token():
+    """Return a well-formed feed provenance token from the request, else None."""
+    token = getattr(request_context, 'feed_token', None)
+    if isinstance(token, str) and EVENT.fullmatch(token):
+        return token
+    return None
 
 
 class Rejected(ValueError):
@@ -383,6 +429,16 @@ class Node:
                          'ticket TEXT PRIMARY KEY, channel TEXT NOT NULL, '
                          'event TEXT NOT NULL, value INTEGER NOT NULL, '
                          'updated REAL NOT NULL) WITHOUT ROWID')
+            # Durable feed provenance, written in the same transaction as the
+            # creating event insert for a subscription-tracked delivery.  A
+            # same-value retry that only joins a pre-existing event never gets
+            # a row, so after an unknown-answer window the gateway can tell a
+            # delivery that created a sample (and owes one feed item / slot)
+            # from one that merely retried an existing value.
+            conn.execute('CREATE TABLE IF NOT EXISTS feed_records ('
+                         'token TEXT PRIMARY KEY, channel TEXT NOT NULL, '
+                         'event TEXT NOT NULL, value INTEGER NOT NULL, '
+                         'updated REAL NOT NULL) WITHOUT ROWID')
 
     def _fenced(self, channel):
         """Return the active fence token for a channel, expiring stale ones."""
@@ -449,6 +505,18 @@ class Node:
                     'channel=excluded.channel, event=excluded.event, '
                     'value=excluded.value, updated=excluded.updated',
                     (intake_ticket, channel, event, sample, time.time()))
+            feed_token = current_feed_token()
+            if feed_token is not None:
+                # Same-transaction provenance for a subscription-tracked write.
+                # Only the creating insert reaches this branch, so the row is
+                # durable proof that this delivery owns the new sample even if
+                # its HTTP answer is lost and the write is retried.
+                conn.execute(
+                    'INSERT INTO feed_records(token,channel,event,value,updated) '
+                    'VALUES (?,?,?,?,?) ON CONFLICT(token) DO UPDATE SET '
+                    'channel=excluded.channel, event=excluded.event, '
+                    'value=excluded.value, updated=excluded.updated',
+                    (feed_token, channel, event, sample, time.time()))
             result = sample
         # A pair leg carries its batch marker and the canonical two-station
         # document.  The evidence row is upserted in the same transaction as
@@ -574,6 +642,23 @@ class Node:
         return {'ticket': row[0], 'channel': row[1],
                 'event': row[2], 'value': row[3]}
 
+    def feed_record(self, path):
+        """Return the durable feed provenance row for one delivery token."""
+        parts = path.split('/')
+        if len(parts) != 3 or parts[1] != 'feed-records':
+            raise Rejected(404, 'unknown feed record endpoint')
+        token = parts[2]
+        if not EVENT.fullmatch(token):
+            raise Rejected(404, 'feed record missing')
+        with database(self.path) as conn:
+            row = conn.execute(
+                'SELECT token, channel, event, value FROM feed_records '
+                'WHERE token=?', (token,)).fetchone()
+        if row is None:
+            raise Rejected(404, 'feed record missing')
+        return {'token': row[0], 'channel': row[1],
+                'event': row[2], 'value': row[3]}
+
     def marked_events(self, path):
         """Return events still carrying an unresolved batch marker per channel."""
         if path != '/marked-events':
@@ -621,6 +706,10 @@ class Node:
             if method != 'GET':
                 raise Rejected(405, 'method unsupported')
             return self.intake_record(path)
+        if path.startswith('/feed-records/'):
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.feed_record(path)
         if path == '/diag/info':
             if method != 'GET':
                 raise Rejected(405, 'method unsupported')
@@ -681,9 +770,34 @@ def call(endpoint, method, path, data=None, timeout=MIGRATION_TIMEOUT, headers=N
 
 
 class Router:
-    def __init__(self, source, destination, path):
+    def __init__(self, source, destination, path, feed_limit=None,
+                 feed_orphan_grace=None, feed_startup_grace=None,
+                 feed_startup_delay=None, feed_startup_rounds=None):
         self.endpoints = {'source': source, 'target': destination}
         self.path = path
+        # Sweep timing overridable for tests that hold an unknown-answer
+        # reservation open while another router instance is still alive.
+        self.feed_orphan_grace = (feed_orphan_grace if feed_orphan_grace
+                                  is not None else Router.FEED_ORPHAN_GRACE)
+        self.feed_startup_grace = (feed_startup_grace
+                                   if feed_startup_grace is not None
+                                   else Router.FEED_STARTUP_GRACE)
+        self.feed_startup_delay = (feed_startup_delay
+                                   if feed_startup_delay is not None
+                                   else Router.FEED_STARTUP_DELAY)
+        self.feed_startup_rounds = (feed_startup_rounds
+                                    if feed_startup_rounds is not None
+                                    else Router.FEED_STARTUP_ROUNDS)
+        # Shared backlog cap.  Both gateways of one deployment read the same
+        # CHANNEL_FEED_LIMIT environment setting; an explicit constructor value
+        # (the tests) overrides it.  The value is also persisted on first boot
+        # so a reopening gateway cannot silently change the quota semantics.
+        self.feed_limit = (feed_limit_from_env() if feed_limit is None
+                           else feed_limit)
+        if not FEED_LIMIT_MIN <= self.feed_limit <= FEED_LIMIT_MAX:
+            raise RuntimeError(
+                f'feed limit must be between {FEED_LIMIT_MIN} '
+                f'and {FEED_LIMIT_MAX}')
         self.locks = {channel: Lock() for channel in CHANNELS}
         self._reaper_stop = threading.Event()
         # Serializes concurrent POST /recover calls across this gateway; the
@@ -736,6 +850,48 @@ class Router:
                          'state TEXT NOT NULL DEFAULT \'pending\', '
                          'status INTEGER NOT NULL DEFAULT 202, '
                          'created REAL NOT NULL, updated REAL NOT NULL)')
+            # Shared append-only subscription log.  ``seq`` is the continuous,
+            # one-based delivery order both reader groups observe.  ``samples``
+            # stores the canonical ``{channel: {event: value}}`` payload, which
+            # only contains channels that gained a new sample (at least one).
+            # ``slots`` is the number of new samples the item occupies; an item
+            # keeps every slot until both readers have acknowledged it.
+            conn.execute('CREATE TABLE IF NOT EXISTS feed_items ('
+                         'seq INTEGER PRIMARY KEY AUTOINCREMENT, '
+                         'samples TEXT NOT NULL, kind TEXT NOT NULL, '
+                         'ref TEXT, slots INTEGER NOT NULL, '
+                         'created REAL NOT NULL)')
+            # One durable head pointer per fixed reader group.  The frontier is
+            # the next sequence the group expects to collect; every sequence
+            # below it has already been acknowledged (possibly on another
+            # gateway or before a restart).
+            conn.execute('CREATE TABLE IF NOT EXISTS feed_cursors ('
+                         'reader TEXT PRIMARY KEY, frontier INTEGER NOT NULL)')
+            for reader in FEED_READERS:
+                conn.execute(
+                    'INSERT INTO feed_cursors(reader, frontier) VALUES(?,1) '
+                    'ON CONFLICT(reader) DO NOTHING', (reader,))
+            # Backlog reservations made by in-flight reports (an unresolved
+            # pair saga or a single write/replay frame between its quota claim
+            # and its outcome).  Every row holds one new-sample slot so the
+            # backlog can never be overcommitted by a pending report; durable
+            # rows survive a gateway exit and are released when the report
+            # either publishes its item or is undone/reaped.
+            conn.execute('CREATE TABLE IF NOT EXISTS feed_reservations ('
+                         'token TEXT PRIMARY KEY, batch TEXT, '
+                         'channel TEXT NOT NULL, event TEXT NOT NULL, '
+                         'created REAL NOT NULL)')
+            # Persisted deployment setting for the shared backlog cap.
+            conn.execute('CREATE TABLE IF NOT EXISTS feed_settings ('
+                         'key TEXT PRIMARY KEY, value INTEGER NOT NULL)')
+            row = conn.execute(
+                "SELECT value FROM feed_settings WHERE key='limit'").fetchone()
+            if row is None:
+                conn.execute(
+                    "INSERT INTO feed_settings(key,value) VALUES('limit',?)",
+                    (self.feed_limit,))
+            else:
+                self.feed_limit = row[0]
         self._reaper = Thread(target=self._reap_loop, name='pair-reaper', daemon=True)
         self._enroller = Thread(target=self._enroll_loop, name='route-enroller', daemon=True)
         self._liveness = Thread(target=self._liveness_loop, name='node-liveness', daemon=True)
@@ -749,17 +905,32 @@ class Router:
         self._intake_threads_lock = Lock()
         self._intake_scheduler = Thread(
             target=self._intake_loop, name='intake-dispatcher', daemon=True)
+        # Tokens owned by single-event reports still in flight inside this
+        # gateway.  The orphan sweep never touches them, so a slow live write
+        # cannot be reconciled out from under its own requester.
+        self._feed_active = set()
+        self._feed_active_lock = Lock()
+        self._feed_startup_stop = threading.Event()
         self._bootstrap()
         self._reaper.start()
         self._enroller.start()
         self._liveness.start()
         self._intake_scheduler.start()
+        # A reopened gateway reconciles unknown-answer reservations from the
+        # previous incarnation shortly after boot, so the documented retry
+        # window never has to wait out the long steady-state grace period.
+        self._feed_startup = Thread(
+            target=self._feed_startup_loop, name='feed-startup-sweep',
+            daemon=True)
+        self._feed_startup.start()
 
     def close(self):
         self._reaper_stop.set()
         self._reaper.join(timeout=1.0)
         self._enroller.join(timeout=1.0)
         self._liveness.join(timeout=1.0)
+        self._feed_startup_stop.set()
+        self._feed_startup.join(timeout=1.0)
         self._intake_stop.set()
         self._intake_scheduler.join(timeout=1.0)
         with self._intake_threads_lock:
@@ -1108,6 +1279,10 @@ class Router:
                         (batch, canonical, time.time(), time.time()))
                     count += 1
                 conn.execute('DELETE FROM pair_jobs')
+                # Any reservations belonged to the in-flight jobs recovery
+                # just settled; the feed log itself is untouched on an intact
+                # routing disk and simply starts empty on a replacement disk.
+                conn.execute('DELETE FROM feed_reservations')
 
     def recover(self):
         """Rebuild routing state onto a replacement routing disk.
@@ -1186,6 +1361,8 @@ class Router:
     def _delete_job(self, batch):
         with database(self.path, write=True) as conn:
             conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+            # Defensive: a removed job can no longer own backlog reservations.
+            self._feed_release_batch(conn, batch)
 
     def _rollback_batch(self, batch, doc):
         """Delete batch-provenance rows on every node that could hold a leg.
@@ -1249,8 +1426,13 @@ class Router:
                 # Only remove the row if this reaper still owns the claim; an
                 # adopting retry has flipped state back to 'running'.
                 with database(self.path, write=True) as conn:
-                    conn.execute("DELETE FROM pair_jobs WHERE batch=? AND state='reaping'",
-                                 (batch,))
+                    deleted = conn.execute(
+                        "DELETE FROM pair_jobs WHERE batch=? AND state='reaping'",
+                        (batch,)).rowcount == 1
+                    if deleted:
+                        # The half-written legs were rolled back above; any
+                        # backlog slots the dead batch reserved must return too.
+                        self._feed_release_batch(conn, batch)
 
     def _reap_loop(self):
         while not self._reaper_stop.wait(PAIR_REAP_INTERVAL):
@@ -1258,6 +1440,10 @@ class Router:
                 self._reap_once()
             except Exception:
                 # The reaper must never die on a transient store error.
+                pass
+            try:
+                self._sweep_orphan_reservations()
+            except Exception:
                 pass
 
     def _owner_endpoint(self, channel, budget=PAIR_OWNER_BUDGET):
@@ -1273,12 +1459,17 @@ class Router:
             time.sleep(POLL_INTERVAL)
 
     def _pair_node_call(self, endpoint, method, path, data=None, batch=None,
-                        budget=PAIR_READ_BUDGET, lease_batch=None, doc=None):
+                        budget=PAIR_READ_BUDGET, lease_batch=None, doc=None,
+                        feed_token=None):
         """Call a node leg, retrying retryable availability/fence failures."""
         deadline = time.monotonic() + budget
         headers = {'X-Pair-Batch': batch} if batch else None
         if headers is not None and doc is not None:
             headers['X-Pair-Doc'] = doc
+        if feed_token is not None:
+            if headers is None:
+                headers = {}
+            headers[FEED_TOKEN_HEADER] = feed_token
         last = None
         while True:
             if lease_batch is not None:
@@ -1294,7 +1485,7 @@ class Router:
                 raise Rejected(503, 'pair node temporarily unavailable') from last
             time.sleep(POLL_INTERVAL)
 
-    def _run_pair_saga(self, batch, doc):
+    def _run_pair_saga(self, batch, doc, feed_tokens):
         canonical = pair_canonical(doc)
         plan = [(channel, next(iter(doc[channel])), doc[channel][next(iter(doc[channel]))])
                 for channel in CHANNELS]
@@ -1327,22 +1518,28 @@ class Router:
         # Order north first so the station whose owner is the stalled target in
         # the acceptance scenario parks before the healthy south leg is sent.
         # Every leg (including one that joins a pre-existing same-value event)
-        # carries its pair evidence so recovery can prove a two-leg commit.
+        # carries its pair evidence so recovery can prove a two-leg commit.  A
+        # reserved leg also carries its feed token, so the station durably
+        # records creating-insert provenance in the same transaction; on commit
+        # that evidence decides which legs become feed samples.
         for channel, event, sample in plan:
+            feed_token = feed_tokens.get(channel)
             if (channel, event) in preexisting:
                 endpoint = self._owner_endpoint(channel)
                 self._touch_job(batch)
                 self._pair_node_call(
                     endpoint, 'PUT', f'/channels/{channel}/{event}', sample,
                     batch=batch, budget=PAIR_WRITE_BUDGET,
-                    lease_batch=batch, doc=canonical)
+                    lease_batch=batch, doc=canonical,
+                    feed_token=feed_token)
                 continue
             endpoint = self._owner_endpoint(channel)
             self._touch_job(batch)
             self._pair_node_call(
                 endpoint, 'PUT', f'/channels/{channel}/{event}', sample,
                 batch=batch, budget=PAIR_WRITE_BUDGET,
-                lease_batch=batch, doc=canonical)
+                lease_batch=batch, doc=canonical,
+                feed_token=feed_token)
 
     def put_pair(self, batch, data):
         doc = parse_pair_batch(batch, data)
@@ -1364,22 +1561,46 @@ class Router:
                          'legs=\'[]\', state=\'running\', deadline=excluded.deadline, '
                          'updated=excluded.updated',
                          (batch, canonical, '[]', now + PAIR_JOB_LEASE, now))
+        # Reserve the backlog slots for every leg that will create a sample
+        # before touching either station.  A full backlog rejects the whole
+        # batch with 507, leaves no sample and occupies nothing; an adopted
+        # retry keeps the original reservations.
         try:
-            self._run_pair_saga(batch, doc)
+            feed_tokens = self.pair_ensure_reservations(batch, doc)
+        except Rejected as exc:
+            if exc.status == 507:
+                with database(self.path, write=True) as conn:
+                    self._feed_release_batch(conn, batch)
+                    conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+            raise
+        try:
+            self._run_pair_saga(batch, doc, feed_tokens)
         except Rejected as exc:
             if exc.status == 503:
-                # Unknown/outage result: keep the lease-backed job so the batch
-                # is queryable-as-pending and a retry can resume the saga.
+                # Unknown/outage result: keep the lease-backed job (and its
+                # slot reservations) so the batch is queryable-as-pending and
+                # a retry can resume the saga without re-reserving.
                 self._touch_job(batch)
                 raise
             # A semantic rejection (conflict/capacity) must leave no batch-owned
             # sample or reservation behind, including a leg an earlier attempt
             # managed to commit with the batch marker.
             self._rollback_batch(batch, doc)
-            self._delete_job(batch)
+            with database(self.path, write=True) as conn:
+                conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+                self._feed_release_batch(conn, batch)
             raise
-        # Phase 3: publish the committed batch and release the job in one txn.
+        # Phase 3: publish the committed batch, its single feed item and the
+        # job release together.  Station evidence decides which reserved legs
+        # actually created samples; a no-new-sample pair commits with no item.
         try:
+            with database(self.path, write=True) as conn:
+                existing = conn.execute('SELECT doc FROM pairs WHERE batch=?', (batch,)).fetchone()
+                if existing is None:
+                    if conn.execute('SELECT COUNT(*) FROM pairs').fetchone()[0] >= BATCH_LIMIT:
+                        raise Rejected(507, 'pair batch limit reached')
+            # Read station provenance outside the short routing write txn.
+            self.pair_publish_or_release(batch, doc)
             with database(self.path, write=True) as conn:
                 existing = conn.execute('SELECT doc FROM pairs WHERE batch=?', (batch,)).fetchone()
                 if existing is None:
@@ -1392,7 +1613,9 @@ class Router:
                 conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
         except Rejected:
             self._rollback_batch(batch, doc)
-            self._delete_job(batch)
+            with database(self.path, write=True) as conn:
+                conn.execute('DELETE FROM pair_jobs WHERE batch=?', (batch,))
+                self._feed_release_batch(conn, batch)
             raise
         except sqlite3.Error as exc:
             raise Rejected(503, 'routing store unavailable') from exc
@@ -1697,6 +1920,484 @@ class Router:
             return 'conflict'
         return None
 
+    # ------------------------------------------------------------------ feed
+
+    @staticmethod
+    def _feed_token():
+        return uuid.uuid4().hex
+
+    def _feed_occupied(self, conn):
+        """Slots currently held: published-but-unacked samples plus pending."""
+        held = conn.execute(
+            'SELECT COALESCE(SUM(slots),0) FROM feed_items fi '
+            'WHERE EXISTS (SELECT 1 FROM feed_cursors fc '
+            'WHERE fc.frontier <= fi.seq)').fetchone()[0]
+        reserved = conn.execute(
+            'SELECT COUNT(*) FROM feed_reservations').fetchone()[0]
+        return held + reserved
+
+    def _feed_claim(self, conn, wanted):
+        """Raise 507 inside a write txn when the backlog cannot fit wanted."""
+        if self._feed_occupied(conn) + wanted > self.feed_limit:
+            raise Rejected(507, 'channel feed backlog limit reached')
+
+    def _feed_insert_reservations(self, conn, entries, batch=None):
+        """Insert reservation rows; entries are (token, channel, event)."""
+        now = time.time()
+        conn.executemany(
+            'INSERT INTO feed_reservations(token,batch,channel,event,created) '
+            'VALUES (?,?,?,?,?)',
+            ((token, batch, channel, event, now)
+             for token, channel, event in entries))
+
+    def _feed_release_token(self, token):
+        with database(self.path, write=True) as conn:
+            conn.execute('DELETE FROM feed_reservations WHERE token=?', (token,))
+
+    def _feed_release_batch(self, conn, batch):
+        conn.execute('DELETE FROM feed_reservations WHERE batch=?', (batch,))
+
+    def get_feed(self, reader):
+        """Return the reader group's current head item, or an empty slot."""
+        if reader not in FEED_READERS:
+            raise Rejected(404, 'unknown feed reader')
+        with database(self.path) as conn:
+            row = conn.execute('SELECT frontier FROM feed_cursors WHERE reader=?',
+                               (reader,)).fetchone()
+            frontier = row[0]
+            item = conn.execute(
+                'SELECT seq, samples FROM feed_items WHERE seq=?',
+                (frontier,)).fetchone()
+        if item is None:
+            return {'item': None}
+        return {'item': {'seq': item[0], 'samples': json.loads(item[1])}}
+
+    def ack_feed(self, reader, data):
+        """Advance one reader group's durable head pointer."""
+        if reader not in FEED_READERS:
+            raise Rejected(404, 'unknown feed reader')
+        if type(data) is not dict or set(data) != {'seq'} or type(data['seq']) is not int \
+                or isinstance(data['seq'], bool) or data['seq'] < 1:
+            raise Rejected(400, 'ack body must be {"seq": <positive integer>}')
+        seq = data['seq']
+        with database(self.path, write=True) as conn:
+            row = conn.execute('SELECT frontier FROM feed_cursors WHERE reader=?',
+                               (reader,)).fetchone()
+            frontier = row[0]
+            if seq < frontier:
+                # An already acknowledged sequence is a harmless retry.
+                return {}
+            if seq != frontier:
+                # Skipping the head, or an ack for a sequence that is not even
+                # a pending item, is a conflict.
+                raise Rejected(409, 'ack sequence is not the current head')
+            if conn.execute('SELECT 1 FROM feed_items WHERE seq=?',
+                            (seq,)).fetchone() is None:
+                raise Rejected(409, 'no feed item for that sequence')
+            conn.execute('UPDATE feed_cursors SET frontier=? WHERE reader=?',
+                         (seq + 1, reader))
+        return {}
+
+    def dispatch_feed(self, method, path, data):
+        parts = path.split('/')
+        # /feed/<reader> or /feed/<reader>/ack
+        if len(parts) != 3 and not (len(parts) == 4 and parts[3] == 'ack'):
+            raise Rejected(404, 'unknown feed endpoint')
+        reader = parts[2]
+        if len(parts) == 3:
+            if method != 'GET':
+                raise Rejected(405, 'method unsupported')
+            return self.get_feed(reader)
+        if method != 'POST':
+            raise Rejected(405, 'method unsupported')
+        return self.ack_feed(reader, data)
+
+    def _feed_owner_endpoint(self, channel, deadline):
+        """Current owner endpoint, riding out a switch like a normal PUT."""
+        while True:
+            owner, phase = self.routing(channel)
+            if owner == 'target':
+                return self.endpoints['target'], owner
+            if phase != 'switching':
+                return self.endpoints['source'], owner
+            if time.monotonic() >= deadline:
+                raise Rejected(503, 'channel handoff in progress')
+            time.sleep(POLL_INTERVAL)
+
+    def _channel_owner_reachable(self, channel):
+        """Whether this channel's authoritative station answers a probe."""
+        owner, _phase = self.routing(channel)
+        if owner not in self.endpoints:
+            return False
+        try:
+            call(self.endpoints[owner], 'GET', '/diag/info',
+                 timeout=RECOVER_PROBE_TIMEOUT)
+            return True
+        except Rejected:
+            return False
+
+    def _feed_record_present(self, endpoint, token):
+        try:
+            call(endpoint, 'GET', f'/feed-records/{token}',
+                 timeout=EVENT_TIMEOUT)
+            return True
+        except Rejected as exc:
+            if exc.status == 404:
+                return False
+            raise
+
+    def _feed_evidence_endpoint(self, token, channel=None):
+        """Find the station holding a token's creating-write evidence.
+
+        The same-transaction feed record is normally on the channel's current
+        owner, but a cutover drains only the events: after a migration the
+        evidence can remain on the old station.  The owner is probed first and
+        the other station second; a reachable station without the row answers
+        404.  When neither station can be consulted the failure propagates so
+        the caller keeps the reservation for a later attempt instead of
+        guessing.
+        """
+        ordered = list(self.endpoints.values())
+        if channel is not None:
+            owner, _phase = self.routing(channel)
+            if owner in self.endpoints:
+                endpoint = self.endpoints[owner]
+                ordered = [endpoint] + [ep for ep in ordered if ep != endpoint]
+        errors = 0
+        for endpoint in ordered:
+            try:
+                if self._feed_record_present(endpoint, token):
+                    return endpoint
+            except Rejected:
+                errors += 1
+        if errors == len(ordered):
+            raise Rejected(503, 'channel store unavailable')
+        return None
+
+    def _feed_settle_single(self, token, channel, event, sample=None):
+        """Finish one single-event (PUT/replay) reservation.
+
+        Returns ``True`` when a feed item was appended (this delivery created
+        the sample) and ``False`` when it only joined a pre-existing value.
+        Station provenance is consulted while the reservation still exists, so
+        an unreachable station leaves the row intact for the next attempt or
+        the orphan sweep; the reservation release and item insert then commit
+        atomically so a crash leaves either the reservation or the item, never
+        both.
+        """
+        # Evidence first: a raised 503 keeps the reservation untouched.
+        endpoint = self._feed_evidence_endpoint(token, channel)
+        if endpoint is None:
+            with database(self.path, write=True) as conn:
+                conn.execute('DELETE FROM feed_reservations WHERE token=?',
+                             (token,))
+            return False
+        if sample is None:
+            sample = call(endpoint, 'GET', f'/channels/{channel}/{event}',
+                          timeout=EVENT_TIMEOUT)
+        with database(self.path, write=True) as conn:
+            owned = conn.execute(
+                'DELETE FROM feed_reservations WHERE token=?',
+                (token,)).rowcount == 1
+            if not owned:
+                return False
+            conn.execute(
+                'INSERT INTO feed_items(samples,kind,ref,slots,created) '
+                "VALUES (?, 'single', ?, 1, ?)",
+                (json.dumps({channel: {event: sample}},
+                            sort_keys=True, separators=(',', ':')),
+                 token, time.time()))
+        return True
+
+    def _reclaim_single_reservation(self, channel, event):
+        """Settle outstanding single reservations for an existing event.
+
+        An unknown-answer write is retried as an ordinary same-value request;
+        this adopts every outstanding reservation for the identity and
+        reconciles each from the station's durable provenance, so the feed
+        item is published inside the successful retry instead of waiting for
+        the orphan sweep.  A token whose delivery never created the event has
+        no station record and is simply released; a creating token appends its
+        item with the value currently held at the owner.
+        """
+        with database(self.path) as conn:
+            tokens = [row[0] for row in conn.execute(
+                'SELECT token FROM feed_reservations WHERE channel=? AND event=? '
+                'AND batch IS NULL', (channel, event)).fetchall()]
+        for token in tokens:
+            self._feed_settle_single(token, channel, event)
+
+    def feed_single_put(self, channel, event, sample):
+        """Ordinary external single-event write with feed/backlog accounting.
+
+        A pre-read keeps same-value retries and different-value conflicts on
+        their ordinary paths without ever touching the backlog, so neither
+        reserves nor (for the retry) appends a subscription item even when the
+        backlog is completely full.
+        """
+        deadline = time.monotonic() + HANDOFF_WAIT
+        while True:
+            endpoint, owner = self._feed_owner_endpoint(channel, deadline)
+            # A read first: an existing identity never touches the backlog, so
+            # same-value retries stay free even when the backlog is full and a
+            # conflicting value keeps its ordinary 409.
+            try:
+                current = call(endpoint, 'GET', f'/channels/{channel}/{event}',
+                               timeout=EVENT_TIMEOUT)
+            except Rejected as exc:
+                if exc.status != 404:
+                    raise
+                current = None
+            if current is not None:
+                if current != sample:
+                    # A different value keeps its ordinary 409.  Reconcile any
+                    # reservation from an earlier lost-answer attempt: a token
+                    # whose delivery never created this conflicting value has
+                    # no station record and is released without an item.
+                    self._reclaim_single_reservation(channel, event)
+                    raise Rejected(409, 'event identity conflict')
+                # Make sure the ordinary write still happens (pair evidence,
+                # idempotent semantics) but without any feed accounting.
+                result = call(endpoint, 'PUT', f'/channels/{channel}/{event}',
+                              sample, EVENT_TIMEOUT)
+                # Adopt an outstanding reservation from a lost-answer first
+                # attempt so its item is published inside this successful retry.
+                self._reclaim_single_reservation(channel, event)
+                return {'owner': owner, 'result': result}
+            return self._feed_reserved_put(channel, event, sample, deadline)
+
+    def feed_replay_put(self, channel, event, sample, known):
+        """Replay-frame write with feed accounting and no per-frame pre-read.
+
+        The ordered replay lane already fetched the channel snapshot once, so
+        ``known`` carries the value this frame's identity had at classification
+        time (or ``None`` for a new identity).  This keeps a parallel lane at
+        one station round trip per frame while preserving the same-value/diff
+        and backlog semantics.
+        """
+        deadline = time.monotonic() + REPLAY_BUDGET
+        if known is not None:
+            if known != sample:
+                self._reclaim_single_reservation(channel, event)
+                raise Rejected(409, 'event identity conflict')
+            endpoint, owner = self._feed_owner_endpoint(channel, deadline)
+            result = call(endpoint, 'PUT', f'/channels/{channel}/{event}',
+                          sample, EVENT_TIMEOUT)
+            self._reclaim_single_reservation(channel, event)
+            return {'owner': owner, 'result': result}
+        with database(self.path) as conn:
+            free = self.feed_limit - self._feed_occupied(conn)
+        if free <= 0:
+            # The lane was serialized specifically because these frames can
+            # exhaust the backlog: a frame reaching this point is past the
+            # last slot and gets the ordinary 507 without touching a station.
+            raise Rejected(507, 'channel feed backlog limit reached')
+        return self._feed_reserved_put(channel, event, sample, deadline)
+
+    def _feed_reserved_put(self, channel, event, sample, deadline):
+        """Reserve one backlog slot, write, and reconcile the reservation."""
+        endpoint, owner = self._feed_owner_endpoint(channel, deadline)
+        token = self._feed_token()
+        with database(self.path, write=True) as conn:
+            self._feed_claim(conn, 1)
+            self._feed_insert_reservations(
+                conn, [(token, channel, event)])
+        self._feed_mark_active(token)
+        try:
+            try:
+                result = call(endpoint, 'PUT', f'/channels/{channel}/{event}',
+                              sample, EVENT_TIMEOUT,
+                              headers={FEED_TOKEN_HEADER: token})
+            except Rejected as exc:
+                if exc.status == FENCE_STATUS:
+                    # Fenced source: wait for the switch and retry against the
+                    # new owner while the reservation stays held (no leak).
+                    self.wait_handoff(channel, deadline)
+                    endpoint, owner = self._feed_owner_endpoint(
+                        channel, deadline)
+                    try:
+                        result = call(
+                            endpoint, 'PUT',
+                            f'/channels/{channel}/{event}',
+                            sample, EVENT_TIMEOUT,
+                            headers={FEED_TOKEN_HEADER: token})
+                    except Rejected as exc2:
+                        if exc2.status in (409, 507):
+                            # Definitive node answer, nothing created.
+                            self._feed_release_token(token)
+                        # Any 503 keeps the reservation for reconciliation.
+                        raise exc2
+                    except (OSError, sqlite3.Error) as exc2:
+                        raise Rejected(
+                            503,
+                            'channel owner temporarily unavailable') from exc2
+                elif exc.status in (409, 507):
+                    # A definitive node answer (identity conflict or station
+                    # capacity) means this delivery created no event, so its
+                    # reservation is released and the ordinary status stands.
+                    self._feed_release_token(token)
+                    raise
+                else:
+                    # A 503 is an availability/unknown-answer failure: the
+                    # station may already have committed durably.  When no
+                    # station is reachable the outcome cannot be known, so
+                    # keep the reservation for a retry or the restart sweep
+                    # rather than guessing that nothing was written.
+                    if not self._channel_owner_reachable(channel):
+                        raise
+                    # The owner answers: reconcile from evidence (the
+                    # cross-station lookup covers post-cutover provenance).
+                    evidence_at = self._feed_evidence_endpoint(token, channel)
+                    if evidence_at is None:
+                        # Reachable but no creating record: this delivery
+                        # genuinely wrote nothing, so release its slot.
+                        self._feed_release_token(token)
+                        raise
+                    # The write committed without its answer: settle into a
+                    # feed item from the provenance and return success.
+                    self._feed_settle_single(
+                        token, channel, event, sample=sample)
+                    current_owner, _ = self.routing(channel)
+                    return {'owner': current_owner, 'result': sample}
+            except (OSError, sqlite3.Error) as exc:
+                # Unknown-answer window: keep the durable reservation so a
+                # retry (or the restart sweep) reconciles against the
+                # station's same-transaction feed_records evidence.
+                raise Rejected(
+                    503,
+                    'channel owner temporarily unavailable') from exc
+            # Success path only.  If the node raced an independent same-value
+            # write the PUT joined it and there is no feed record: the
+            # reservation is released with no item and no slot consumed.  A
+            # creating insert appends exactly one item.
+            self._feed_settle_single(token, channel, event, sample=sample)
+            return {'owner': owner, 'result': result}
+        finally:
+            self._feed_mark_done(token)
+
+    def pair_ensure_reservations(self, batch, doc):
+        """Reserve every leg that will create a sample; raise 507 atomically.
+
+        Idempotent across retries of an unresolved batch: when the batch's
+        reservations already exist they are adopted unchanged.
+        """
+        with database(self.path) as conn:
+            existing = conn.execute(
+                'SELECT channel, event, token FROM feed_reservations '
+                'WHERE batch=?', (batch,)).fetchall()
+        if existing:
+            return {channel: token for channel, _event, token in existing}
+        candidates = []
+        token_map = {}
+        for channel in CHANNELS:
+            event, _sample = next(iter(doc[channel].items()))
+            token = self._feed_token()
+            token_map[channel] = token
+            candidates.append((token, channel, event))
+        with database(self.path, write=True) as conn:
+            self._feed_claim(conn, len(candidates))
+            self._feed_insert_reservations(conn, candidates, batch=batch)
+        return token_map
+
+    def pair_publish_or_release(self, batch, doc):
+        """At commit time: publish one item for the batch's new legs.
+
+        Station feed_records evidence decides which reserved legs actually
+        created a sample (a leg can join a same-value event that won an
+        independent race); legs that created nothing release their slots with
+        no item contribution.  A batch whose legs all joined pre-existing
+        values commits without any feed item, as required for no-new-sample
+        pairs.
+        """
+        with database(self.path) as conn:
+            rows = conn.execute(
+                'SELECT token, channel, event FROM feed_reservations '
+                'WHERE batch=?', (batch,)).fetchall()
+        samples = {}
+        creating_tokens = []
+        for token, channel, event in rows:
+            # Cross-station lookup also covers a cutover that left the
+            # evidence on the old station; an unreachable station raises and
+            # keeps every reservation and the job for the retry.
+            endpoint = self._feed_evidence_endpoint(token, channel)
+            if endpoint is not None:
+                sample = call(endpoint, 'GET',
+                              f'/channels/{channel}/{event}',
+                              timeout=EVENT_TIMEOUT)
+                samples.setdefault(channel, {})[event] = sample
+                creating_tokens.append(token)
+        with database(self.path, write=True) as conn:
+            # Remove every reservation for this batch first.
+            conn.execute('DELETE FROM feed_reservations WHERE batch=?', (batch,))
+            if samples:
+                conn.execute(
+                    'INSERT INTO feed_items(samples,kind,ref,slots,created) '
+                    "VALUES (?, 'pair', ?, ?, ?)",
+                    (json.dumps(samples, sort_keys=True,
+                                separators=(',', ':')),
+                     batch,
+                     sum(len(events) for events in samples.values()),
+                     time.time()))
+
+    # ----------------------------------------------------- orphan reservation
+
+    # A single-event reservation older than this grace period whose report is
+    # no longer running is treated as an unknown-answer orphan and reconciled
+    # from station evidence.  The grace period comfortably exceeds every
+    # in-flight station call budget, so a live slow request is never swept.
+    FEED_ORPHAN_GRACE = 15.0
+    FEED_ORPHAN_BATCH = 32
+    # Right after a restart all durable reservations belong to reports the
+    # previous incarnation never answered.  The startup grace must exceed the
+    # longest a genuinely new request can take (so reopen traffic is never
+    # mistaken for an orphan) while still settling stale rows promptly; the
+    # rounds below keep total reconciliation inside the documented retry
+    # window even when a station is briefly unreachable at boot.
+    FEED_STARTUP_GRACE = 3.0
+    FEED_STARTUP_DELAY = 0.25
+    FEED_STARTUP_ROUNDS = 10
+
+    def _feed_mark_active(self, token):
+        with self._feed_active_lock:
+            self._feed_active.add(token)
+
+    def _feed_mark_done(self, token):
+        with self._feed_active_lock:
+            self._feed_active.discard(token)
+
+    def _feed_sweep_once(self, grace):
+        cutoff = time.time() - grace
+        with database(self.path) as conn:
+            rows = conn.execute(
+                'SELECT token, channel, event FROM feed_reservations '
+                'WHERE batch IS NULL AND created <= ? LIMIT ?',
+                (cutoff, self.FEED_ORPHAN_BATCH)).fetchall()
+        with self._feed_active_lock:
+            active = set(self._feed_active)
+        for token, channel, event in rows:
+            if token in active:
+                continue
+            try:
+                self._feed_settle_single(token, channel, event)
+            except Exception:
+                # Evidence unreachable: leave the row for the next sweep.
+                pass
+
+    def _sweep_orphan_reservations(self):
+        self._feed_sweep_once(self.feed_orphan_grace)
+
+    def _feed_startup_loop(self):
+        # Repeated rounds let evidence that is briefly unreachable settle as
+        # soon as the station answers again, still well inside the retry
+        # window.  Afterwards the steady-state reaper sweep takes over.
+        for _ in range(self.feed_startup_rounds):
+            if self._feed_startup_stop.wait(self.feed_startup_delay):
+                return
+            try:
+                self._feed_sweep_once(self.feed_startup_grace)
+            except Exception:
+                pass
+
     def routing(self, channel):
         """Return (committed owner, live handoff phase) from the shared DB."""
         with database(self.path) as conn:
@@ -1729,9 +2430,15 @@ class Router:
         """Apply enrollment and degraded-mode channel availability rules."""
         if not self.enrolled():
             raise Rejected(503, 'routing database recovering; call POST /recover')
-        if path.startswith('/pairs/') or path.startswith('/move/'):
-            if self._degraded():
-                raise Rejected(503, 'paired writes and migrations need both stations')
+        if path.startswith(('/pairs/', '/move/')) and self._degraded():
+            # The shared liveness table can lag a station that recovered
+            # immediately before a reopened gateway's first request.  Probe
+            # once before refusing so a healthy pair retry answers promptly;
+            # a genuinely unreachable station still returns 503.
+            statuses = self._probe_nodes()
+            if not all(statuses.values()):
+                raise Rejected(
+                    503, 'paired writes and migrations need both stations')
 
     def acquire_migration(self, channel):
         holder = uuid.uuid4().hex
@@ -1781,6 +2488,8 @@ class Router:
         if path == '/recover' and method == 'POST':
             return self.recover()
         self._gate_serving(method, path)
+        if path.startswith('/feed/'):
+            return self.dispatch_feed(method, path, data)
         if path.startswith('/intake/'):
             return self.dispatch_intake(method, path, data)
         if path.startswith('/pairs/'):
@@ -1821,6 +2530,15 @@ class Router:
             raise Rejected(503, 'pair batch pending, retry the single write')
         if event is not None and event in self._uncommitted_markers(channel, owner):
             raise Rejected(503, 'unresolved pair leg, retry once recovery settles')
+        # Store-and-forward deliveries keep their own provenance semantics and
+        # never create subscription items or consume feed backlog slots.
+        is_intake = isinstance(headers, dict) and bool(headers.get('X-Intake-Ticket'))
+        if event is not None and not is_intake:
+            # Every ordinary per-event write (external PUTs and replay frames)
+            # goes through the feed-aware path: same-value retries stay free,
+            # new identities reserve/release backlog slots and append exactly
+            # one subscription item on success.
+            return self.feed_single_put(channel, event, data)
         deadline = time.monotonic() + HANDOFF_WAIT
         while True:
             owner, phase = self.routing(channel)
@@ -1947,24 +2665,46 @@ class Router:
                 results[index] = 503
         return {'frames': results}
 
+    def _replay_channel_snapshot(self, channel):
+        """One channel snapshot per lane for frame classification.
+
+        Fetching the owner's snapshot once lets every frame skip its own
+        pre-read while still distinguishing same-value joins, conflicts and
+        new identities.  Anything unreadable returns ``None`` and the frames
+        fall back to the safe reserving path (a same-value miss only costs a
+        transient, quickly reclaimed slot).
+        """
+        try:
+            owner, _phase = self.routing(channel)
+            if owner == UNKNOWN_OWNER:
+                return None
+            snapshot = call(self.endpoints[owner], 'GET',
+                            f'/channels/{channel}',
+                            timeout=REPLAY_CLASSIFY_TIMEOUT)
+            return snapshot if isinstance(snapshot, dict) else None
+        except Exception:
+            return None
+
     def _replay_channel_lane(self, channel, seq, results, deadline):
-        if self._replay_channel_ordered(channel, seq):
+        snapshot = self._replay_channel_snapshot(channel)
+        if self._replay_channel_ordered(channel, seq, snapshot):
             # Strict occurrence order: each frame fully settles before the
             # next is attempted, exactly matching sequential single PUTs.
             for index, frame in seq:
-                results[index] = self._replay_one_frame(frame, deadline)
+                results[index] = self._replay_one_frame(frame, deadline, snapshot)
             return
         # Independent new identities with room for all of them: bounded
         # concurrency preserves every per-frame outcome and the final store
         # while hiding a slow station round trip behind parallel calls.
         workers = min(REPLAY_CHANNEL_WORKERS, len(seq))
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futures = {pool.submit(self._replay_one_frame, frame, deadline): index
+            futures = {pool.submit(self._replay_one_frame, frame, deadline,
+                                   snapshot): index
                        for index, frame in seq}
             for future in as_completed(futures):
                 results[futures[future]] = future.result()
 
-    def _replay_channel_ordered(self, channel, seq):
+    def _replay_channel_ordered(self, channel, seq, snapshot=None):
         """Whether this channel's packet sequence must be applied in order."""
         try:
             ids = [frame.event for _, frame in seq]
@@ -1976,21 +2716,31 @@ class Router:
             if owner == UNKNOWN_OWNER:
                 return True
             # Distinct ids can still be order-dependent when the channel is
-            # nearly full: the first frames win the last slots.  Ask the
-            # owner directly (classification only; the real writes still go
-            # through the full gateway path).
-            snapshot = call(self.endpoints[owner], 'GET',
-                            f'/channels/{channel}',
-                            timeout=REPLAY_CLASSIFY_TIMEOUT)
+            # nearly full: the first frames win the last slots.  Reuse the
+            # lane's single snapshot (classification only; the real writes
+            # still go through the full gateway path).
+            if snapshot is None:
+                snapshot = call(self.endpoints[owner], 'GET',
+                                f'/channels/{channel}',
+                                timeout=REPLAY_CLASSIFY_TIMEOUT)
             if not isinstance(snapshot, dict):
                 return True
-            return len(seq) > MAX_EVENTS - len(snapshot)
+            if len(seq) > MAX_EVENTS - len(snapshot):
+                return True
+            # The feed backlog has its own, much smaller cap (the acceptance
+            # runs with four slots).  When this channel's frames could compete
+            # for the last feed slots, serialize them so packet position -- not
+            # thread scheduling -- decides which first frames get the slots and
+            # which later ones receive 507, matching sequential reports.
+            with database(self.path) as conn:
+                free_feed = self.feed_limit - self._feed_occupied(conn)
+            return len(seq) > free_feed
         except Exception:
             # Anything unreadable or unexpected keeps the safe ordered path,
             # which also retries a temporarily unavailable owner.
             return True
 
-    def _replay_one_frame(self, frame, deadline):
+    def _replay_one_frame(self, frame, deadline, snapshot=None):
         """Replay one valid frame, retrying retryable station unavailability."""
         channel, event, sample = frame.channel, frame.event, frame.value
         try:
@@ -2001,6 +2751,7 @@ class Router:
             # Same rule as an ordinary single PUT racing an unresolved pair:
             # retryable 503 and no sample written.
             return 503
+        known = snapshot.get(event) if isinstance(snapshot, dict) else None
         last_status = 503
         while True:
             remaining = deadline - time.monotonic()
@@ -2012,8 +2763,7 @@ class Router:
                 # in-flight call cannot push the response past the client's
                 # six-second collection window.
                 attempt_timeout = min(REPLAY_CALL_TIMEOUT, max(0.05, remaining))
-                self.dispatch('PUT', f'/channels/{channel}/{event}', sample,
-                              write_timeout=attempt_timeout)
+                self.feed_replay_put(channel, event, sample, known)
                 return 200
             except Rejected as exc:
                 last_status = exc.status
@@ -2043,6 +2793,7 @@ class Handler(BaseHTTPRequestHandler):
         request_context.pair_batch = self.headers.get('X-Pair-Batch')
         request_context.pair_doc = self.headers.get('X-Pair-Doc')
         request_context.intake_ticket = self.headers.get('X-Intake-Ticket')
+        request_context.feed_token = self.headers.get(FEED_TOKEN_HEADER)
         try:
             length = self.headers.get('Content-Length', '0')
             if (self.headers.get('Transfer-Encoding') or len(length) > 8
@@ -2084,6 +2835,7 @@ class Handler(BaseHTTPRequestHandler):
             request_context.pair_batch = None
             request_context.pair_doc = None
             request_context.intake_ticket = None
+            request_context.feed_token = None
         raw = json.dumps(result).encode('utf-8')
         try:
             self.send_response(status)
