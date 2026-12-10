@@ -16,14 +16,17 @@ served by the new owner, so no confirmed event is lost, duplicated or moved
 with a changed value.
 """
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import closing, contextmanager
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import re
 import sqlite3
+import struct
 import time
 import uuid
+import zlib
 import threading
 from threading import Lock, Thread
 
@@ -72,6 +75,33 @@ ENROLL_INTERVAL = 0.5
 LIVENESS_INTERVAL = 0.25
 UNKNOWN_OWNER = 'unknown'
 
+# Disconnection-recorder replay packets (POST /replay, application/octet-stream).
+# Wire framing is HDLC-like: the packet opens with a single 0x7e header and
+# every segment (one frame) is closed by 0x7e.  Inside a segment 7d 5e and
+# 7d 5d unescape to 7e and 7d; any other 7d lead is a bad escape.  A decoded
+# frame is channel byte (0=north, 1=south), ID length, ASCII ID in the normal
+# event format, signed big-endian int32 sample and big-endian CRC-32 (zlib)
+# over every preceding frame byte.
+REPLAY_MARK = 0x7E
+REPLAY_ESCAPE = 0x7D
+REPLAY_ESCAPED_MARK = 0x5E
+REPLAY_ESCAPED_ESCAPE = 0x5D
+REPLAY_MAX_BYTES = 16 * 1024
+REPLAY_MAX_FRAMES = 64
+# The client must collect the whole result within six seconds of finishing
+# the send.  Processing stops retrying a frame at this shared deadline so the
+# answer (and its in-flight call overrun) stays inside that budget; the
+# deadline still covers a station recovering inside the documented 2.5s
+# window with room for the ordered north chain to finish afterwards.
+REPLAY_BUDGET = 4.6
+REPLAY_CALL_TIMEOUT = 1.0
+REPLAY_CLASSIFY_TIMEOUT = 0.8
+# Bounded intra-channel concurrency for frames that are provably independent
+# (distinct ids and enough free capacity).  Eight slow ~70ms station round
+# trips in parallel drain 36 new samples in well under the two-second
+# readability window without bursting the station accept queue.
+REPLAY_CHANNEL_WORKERS = 8
+
 # Per-request transport context for the internal batch provenance header.
 # Handler threads are one-request threads, so a thread-local is enough and
 # keeps the wire path identical to an ordinary single-event PUT.
@@ -115,6 +145,164 @@ def parse_pair_batch(batch, data):
 
 def pair_canonical(doc):
     return json.dumps(doc, sort_keys=True, separators=(',', ':'))
+
+
+# ----------------------------------------------------------------- replay codec
+
+class ReplayFrame:
+    """One structurally valid replay frame addressed to a channel."""
+
+    __slots__ = ('channel', 'event', 'value')
+
+    def __init__(self, channel, event, value):
+        self.channel = channel
+        self.event = event
+        self.value = value
+
+
+def encode_replay_frame(channel_byte, event, value, bad_crc=False):
+    """Encode the unescaped frame payload (channel..CRC) for one frame."""
+    if channel_byte not in (0, 1):
+        raise ValueError('replay channel byte must be 0 (north) or 1 (south)')
+    if not isinstance(event, str) or not EVENT.fullmatch(event):
+        raise ValueError('invalid replay event identifier')
+    if type(value) is not int or not -(2 ** 31) <= value < 2 ** 31:
+        raise ValueError('replay sample must be a signed 32-bit integer')
+    ident = event.encode('ascii')
+    body = bytes((channel_byte, len(ident))) + ident + struct.pack('>i', value)
+    crc = zlib.crc32(body) & 0xFFFFFFFF
+    if bad_crc:
+        crc ^= 0xFFFFFFFF
+    return body + struct.pack('>I', crc)
+
+
+def escape_replay_segment(payload):
+    """Escape the frame payload so no raw 0x7e/0x7d survives in a segment."""
+    out = bytearray()
+    for byte in payload:
+        if byte == REPLAY_MARK:
+            out.extend((REPLAY_ESCAPE, REPLAY_ESCAPED_MARK))
+        elif byte == REPLAY_ESCAPE:
+            out.extend((REPLAY_ESCAPE, REPLAY_ESCAPED_ESCAPE))
+        else:
+            out.append(byte)
+    return bytes(out)
+
+
+def build_replay_packet(frames):
+    """Build a wire packet from frame specifications.
+
+    Each specification is either a ``(channel_byte, event, value[, bad_crc])``
+    tuple or an already-encoded raw frame ``bytes`` (used to craft malformed
+    segments in tests).  The leading 0x7e header and the closing 0x7e of
+    every segment are added here.
+    """
+    packet = bytearray((REPLAY_MARK,))
+    for spec in frames:
+        if isinstance(spec, (bytes, bytearray)):
+            payload = bytes(spec)
+        else:
+            channel_byte, event, value = spec[:3]
+            bad_crc = bool(spec[3]) if len(spec) > 3 else False
+            payload = encode_replay_frame(
+                channel_byte, event, value, bad_crc=bad_crc)
+        packet.extend(escape_replay_segment(payload))
+        packet.append(REPLAY_MARK)
+    return bytes(packet)
+
+
+def _unescape_replay_segment(raw):
+    """Reverse segment escaping; return ``None`` on an invalid escape."""
+    out = bytearray()
+    i = 0
+    while i < len(raw):
+        byte = raw[i]
+        if byte == REPLAY_ESCAPE:
+            if i + 1 >= len(raw):
+                return None  # dangling escape lead at segment end
+            following = raw[i + 1]
+            if following == REPLAY_ESCAPED_MARK:
+                out.append(REPLAY_MARK)
+            elif following == REPLAY_ESCAPED_ESCAPE:
+                out.append(REPLAY_ESCAPE)
+            else:
+                return None  # any other escape pair is invalid
+            i += 2
+        else:
+            out.append(byte)
+            i += 1
+    return bytes(out)
+
+
+def _parse_replay_payload(payload):
+    """Validate and decode an unescaped frame payload; ``None`` if bad."""
+    if len(payload) < 10:
+        return None
+    channel_byte = payload[0]
+    if channel_byte not in (0, 1):
+        return None
+    id_length = payload[1]
+    # channel(1) + id-length(1) + ID + sample(4) + CRC(4)
+    if len(payload) != 2 + id_length + 8:
+        return None
+    try:
+        event = payload[2:2 + id_length].decode('ascii')
+    except UnicodeDecodeError:
+        return None
+    if not EVENT.fullmatch(event):
+        return None
+    value = struct.unpack('>i', payload[2 + id_length:6 + id_length])[0]
+    stored_crc = struct.unpack('>I', payload[6 + id_length:10 + id_length])[0]
+    calculated_crc = zlib.crc32(payload[:6 + id_length]) & 0xFFFFFFFF
+    if stored_crc != calculated_crc:
+        return None
+    return ReplayFrame(CHANNELS[channel_byte], event, value)
+
+
+def _parse_replay_segment(raw):
+    payload = _unescape_replay_segment(raw)
+    if payload is None:
+        return None
+    return _parse_replay_payload(payload)
+
+
+def parse_replay_packet(packet):
+    """Parse a raw replay packet into one item per segment position.
+
+    A valid item is a :class:`ReplayFrame`; a structurally bad segment (empty
+    segment, bad escape, bad content or CRC, or a trailing unclosed non-empty
+    segment) is ``None`` and maps to a per-frame ``400`` result.
+
+    Fatal packet-level problems raise :class:`Rejected(400)` before any frame
+    is processed: a missing leading header, an empty packet, the 16 KiB or
+    64-frame limit, or a packet with no segment at all.
+    """
+    if (not isinstance(packet, (bytes, bytearray)) or len(packet) == 0
+            or packet[0] != REPLAY_MARK):
+        raise Rejected(400, 'replay packet must start with the 0x7e header')
+    if len(packet) > REPLAY_MAX_BYTES:
+        raise Rejected(400, 'replay packet exceeds the 16 KiB limit')
+    items = []
+    segment = bytearray()
+    for byte in packet[1:]:
+        if byte == REPLAY_MARK:
+            # The delimiter closes the current segment (possibly empty, which
+            # is itself one bad frame position).
+            items.append(_parse_replay_segment(bytes(segment)))
+            segment = bytearray()
+        else:
+            segment.append(byte)
+    if segment:
+        # Bytes after the last closing delimiter (or after the header when no
+        # delimiter exists) are a trailing non-empty segment that never got
+        # its closing 0x7e: the framing rule counts it as one bad frame even
+        # when the undecoded bytes happen to look like a valid frame.
+        items.append(None)
+    if not items:
+        raise Rejected(400, 'replay packet contains no frames')
+    if len(items) > REPLAY_MAX_FRAMES:
+        raise Rejected(400, 'replay packet exceeds the 64 frame limit')
+    return items
 
 
 @contextmanager
@@ -1215,7 +1403,7 @@ class Router:
                 raise Rejected(503, 'channel handoff in progress')
             time.sleep(POLL_INTERVAL)
 
-    def dispatch(self, method, path, data):
+    def dispatch(self, method, path, data, write_timeout=EVENT_TIMEOUT):
         path = path.split('?', 1)[0]
         if path == '/recover' and method == 'POST':
             return self.recover()
@@ -1264,13 +1452,15 @@ class Router:
             if owner == UNKNOWN_OWNER or not self._node_reachable(owner):
                 raise Rejected(503, 'channel owner temporarily unavailable')
             if owner == 'target':
-                result = call(self.endpoints['target'], method, path, data, EVENT_TIMEOUT)
+                result = call(self.endpoints['target'], method, path, data,
+                              write_timeout)
                 return {'owner': 'target', 'result': result}
             if phase == 'switching':
                 self.wait_handoff(channel, deadline)
                 continue
             try:
-                result = call(self.endpoints['source'], method, path, data, EVENT_TIMEOUT)
+                result = call(self.endpoints['source'], method, path, data,
+                              write_timeout)
                 return {'owner': 'source', 'result': result}
             except Rejected as exc:
                 if exc.status != FENCE_STATUS:
@@ -1344,6 +1534,130 @@ class Router:
                 except sqlite3.Error:
                     pass
 
+    # ---------------------------------------------------------------- replay
+
+    def replay(self, raw):
+        """Apply a framed recorder packet and return ``{'frames': [status]}``.
+
+        The returned list has one entry per packet segment in original
+        position order.  Bad segments are already ``400``; every valid frame
+        is routed through the ordinary per-channel write path to its current
+        authoritative owner, so identity, capacity, visibility, fence and
+        pair-contention rules all apply unchanged.
+
+        Scheduling keeps the per-channel occurrence order observable: a
+        channel whose sequence has repeated identities or could hit the
+        capacity ceiling is replayed as one ordered chain; a channel whose
+        frames are distinct and fit is fanned out with bounded concurrency
+        (observationally identical to ordered reports for independent ids).
+        The two channels run as concurrent lanes, so a stalled north owner
+        never delays the healthy south backfill.
+        """
+        items = parse_replay_packet(raw)
+        results = [400 if item is None else None for item in items]
+        groups = {}
+        for index, item in enumerate(items):
+            if item is not None:
+                groups.setdefault(item.channel, []).append((index, item))
+        deadline = time.monotonic() + REPLAY_BUDGET
+        if groups:
+            with ThreadPoolExecutor(max_workers=len(groups)) as outer:
+                lanes = [outer.submit(self._replay_channel_lane, channel, seq,
+                                      results, deadline)
+                         for channel, seq in groups.items()]
+                for lane in lanes:
+                    lane.result()
+        for index, status in enumerate(results):
+            if status is None:
+                results[index] = 503
+        return {'frames': results}
+
+    def _replay_channel_lane(self, channel, seq, results, deadline):
+        if self._replay_channel_ordered(channel, seq):
+            # Strict occurrence order: each frame fully settles before the
+            # next is attempted, exactly matching sequential single PUTs.
+            for index, frame in seq:
+                results[index] = self._replay_one_frame(frame, deadline)
+            return
+        # Independent new identities with room for all of them: bounded
+        # concurrency preserves every per-frame outcome and the final store
+        # while hiding a slow station round trip behind parallel calls.
+        workers = min(REPLAY_CHANNEL_WORKERS, len(seq))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = {pool.submit(self._replay_one_frame, frame, deadline): index
+                       for index, frame in seq}
+            for future in as_completed(futures):
+                results[futures[future]] = future.result()
+
+    def _replay_channel_ordered(self, channel, seq):
+        """Whether this channel's packet sequence must be applied in order."""
+        try:
+            ids = [frame.event for _, frame in seq]
+            if len(set(ids)) != len(ids):
+                # Repeated ids carry conflict/idempotency ordering (the
+                # quota-owner chain in the acceptance uses this).
+                return True
+            owner, _phase = self.routing(channel)
+            if owner == UNKNOWN_OWNER:
+                return True
+            # Distinct ids can still be order-dependent when the channel is
+            # nearly full: the first frames win the last slots.  Ask the
+            # owner directly (classification only; the real writes still go
+            # through the full gateway path).
+            snapshot = call(self.endpoints[owner], 'GET',
+                            f'/channels/{channel}',
+                            timeout=REPLAY_CLASSIFY_TIMEOUT)
+            if not isinstance(snapshot, dict):
+                return True
+            return len(seq) > MAX_EVENTS - len(snapshot)
+        except Exception:
+            # Anything unreadable or unexpected keeps the safe ordered path,
+            # which also retries a temporarily unavailable owner.
+            return True
+
+    def _replay_one_frame(self, frame, deadline):
+        """Replay one valid frame, retrying retryable station unavailability."""
+        channel, event, sample = frame.channel, frame.event, frame.value
+        try:
+            contended = self._pending_identity(channel, event)
+        except sqlite3.Error:
+            contended = False
+        if contended:
+            # Same rule as an ordinary single PUT racing an unresolved pair:
+            # retryable 503 and no sample written.
+            return 503
+        last_status = 503
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return last_status
+            try:
+                # Bound the upstream call by both the normal replay call
+                # budget and the time left before the answer deadline, so an
+                # in-flight call cannot push the response past the client's
+                # six-second collection window.
+                attempt_timeout = min(REPLAY_CALL_TIMEOUT, max(0.05, remaining))
+                self.dispatch('PUT', f'/channels/{channel}/{event}', sample,
+                              write_timeout=attempt_timeout)
+                return 200
+            except Rejected as exc:
+                last_status = exc.status
+                if exc.status in (400, 404, 405, 409, 507):
+                    # Terminal identity/capacity/validation outcomes.
+                    return exc.status
+                if exc.status == 503:
+                    message = str(exc)
+                    if ('pair' in message or 'pending' in message
+                            or 'unresolved' in message):
+                        # Pair contention / unresolved marker is a stable
+                        # per-frame rejection for this packet attempt.
+                        return 503
+                    # Owner unavailable, handoff wait or a transport failure:
+                    # retry until the shared replay budget expires.
+            except (OSError, sqlite3.Error):
+                last_status = 503
+            time.sleep(POLL_INTERVAL)
+
 
 class Handler(BaseHTTPRequestHandler):
     def setup(self):
@@ -1365,7 +1679,16 @@ class Handler(BaseHTTPRequestHandler):
             if len(data) != size:
                 raise Rejected(400, 'truncated request body')
             path = self.path.split('?', 1)[0]
-            result = self.server.app.dispatch(self.command, path, json.loads(data) if size else None)
+            replay_app = getattr(self.server.app, 'replay', None)
+            if path == '/replay' and callable(replay_app):
+                # Binary framed packet is gateway-only; the body is opaque
+                # octet stream, not JSON, and Router.replay owns the mapping.
+                if self.command != 'POST':
+                    raise Rejected(405, 'method unsupported')
+                result = replay_app(data)
+            else:
+                result = self.server.app.dispatch(
+                    self.command, path, json.loads(data) if size else None)
             status = 200
         except Rejected as exc:
             status, result = exc.status, {'error': str(exc)}
